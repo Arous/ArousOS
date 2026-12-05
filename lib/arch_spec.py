@@ -3263,9 +3263,9 @@ def render_readme(inv: dict[str, Any]) -> str:
         "## Auto-Synced Repository Inventory",
         "",
         "<!-- AUTO-INVENTORY:START -->",
-        f"**Spec Hash:** `#{inv['spec_hash7']}` (`{inv['source_file_count']}` source files)  ",
+        f"- **Spec Hash:** `#{inv['spec_hash7']}` (`{inv['source_file_count']}` source files)",
         (
-            f"**Router Budget (`templates/AGENTS.router.md`):** "
+            f"- **Router Budget (`templates/AGENTS.router.md`):** "
             f"`{c['router_tokens']} / {c['router_limit']} tok` · `{code_block_state}` · **{router_badge}**"
         ),
         "",

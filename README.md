@@ -1,6 +1,6 @@
 # ArousOS v2.5 — AI-Native Personal Engineering OS
 
-`Spec #c979dbd` `Rules: 2` `Skills: 9` `Hard Gates: 1` `Router Budget: 344/500 tok (PASS)` `Python 3.11+ Stdlib` `macOS · Ubuntu · Docker` `Agents: claude · codex · oh-my-pi · agy`
+`Spec #401e94d` `Rules: 2` `Skills: 9` `Hard Gates: 1` `Router Budget: 344/500 tok (PASS)` `Python 3.11+ Stdlib` `macOS · Ubuntu · Docker` `Agents: claude · codex · oh-my-pi · agy`
 
 Universal 2-Tier Single Source of Truth (`~/my-engineering-os`) for **Claude Code**, **Codex**, **Oh-My-Pi**, and **Antigravity**. Built 100% on the Python 3.11+ standard library with zero external runtime dependencies, fail-open SQLite WAL event capture, isolated `/tmp` nightly curation, and zero-rot auto-synced architecture diagrams.
 
@@ -31,8 +31,8 @@ Open the 100% self-contained interactive blueprint dashboard (with live SQLite t
 ## Auto-Synced Repository Inventory
 
 <!-- AUTO-INVENTORY:START -->
-**Spec Hash:** `#c979dbd` (`35` source files)  
-**Router Budget (`templates/AGENTS.router.md`):** `344 / 500 tok` · `0 fenced blocks` · **PASS**
+- **Spec Hash:** `#401e94d` (`35` source files)
+- **Router Budget (`templates/AGENTS.router.md`):** `344 / 500 tok` · `0 fenced blocks` · **PASS**
 
 ### Global Rules (`global/rules/*.md`)
 
