@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Refresh live SQLite metrics and open or serve the ArousOS interactive HTML dashboard."""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import os
+import subprocess
+import sys
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+_SCRIPT_REPO = Path(__file__).resolve().parent.parent
+if str(_SCRIPT_REPO) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_REPO))
+
+from lib.common import (  # noqa: E402
+    detect_host_os,
+    resolve_repo_root,
+    write_live_metrics,
+)
+
+
+class _QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="os-dashboard",
+        description="Refresh live metrics and open or serve docs/dashboard/index.html.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="Explicit repository root (default: auto-resolved).",
+    )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Serve repository over local HTTP on 127.0.0.1:<port>.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8787,
+        help="Port for --serve or headless HTTP mode (default: 8787).",
+    )
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Do not automatically launch desktop browser.",
+    )
+    return parser
+
+
+def _refresh_live_metrics(repo_root: Path) -> None:
+    render_script = repo_root / "bin" / "os-render-docs"
+    if render_script.is_file():
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(render_script),
+                "--repo-root",
+                str(repo_root),
+                "--live-only",
+                "--quiet",
+            ],
+            check=False,
+        )
+        if res.returncode == 0:
+            return
+    write_live_metrics(repo_root)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    repo_root = resolve_repo_root(args.repo_root)
+
+    _refresh_live_metrics(repo_root)
+
+    dashboard_path = repo_root / "docs" / "dashboard" / "index.html"
+    if not dashboard_path.is_file():
+        render_script = repo_root / "bin" / "os-render-docs"
+        if render_script.is_file():
+            subprocess.run(
+                [sys.executable, str(render_script), "--repo-root", str(repo_root), "--quiet"],
+                check=False,
+            )
+    if not dashboard_path.is_file():
+        print(
+            f"os-dashboard: missing {dashboard_path}. Run os-render-docs first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    host_os = detect_host_os()
+    has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    should_serve = args.serve or host_os == "linux-docker" or (host_os == "linux" and not has_display)
+
+    if should_serve:
+        handler = functools.partial(_QuietHandler, directory=str(repo_root))
+        server = _ReusableThreadingHTTPServer(("127.0.0.1", args.port), handler)
+        url = f"http://127.0.0.1:{args.port}/docs/dashboard/index.html"
+        print(url, flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 0
+
+    print(str(dashboard_path), flush=True)
+    if args.no_open:
+        return 0
+
+    if host_os == "darwin":
+        subprocess.run(["open", str(dashboard_path)], check=False)
+    elif host_os == "linux" and has_display:
+        subprocess.run(["xdg-open", str(dashboard_path)], check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

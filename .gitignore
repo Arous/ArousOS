@@ -1,0 +1,18 @@
+# ArousOS / Personal Engineering OS — Runtime & Ephemeral Artifacts
+
+# SQLite WAL runtime ledger & live dashboard telemetry
+state/*.db*
+state/live_metrics.js
+
+# Python bytecode & caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# OS & local environment overrides
+.DS_Store
+.envrc.local
+
+# Backup snapshots created by os-sync-agents / safe migrations
+*.bak

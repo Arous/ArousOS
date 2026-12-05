@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Fail-open multi-agent error & learning capture CLI for Engineering OS."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import select
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_HOOK_MODE = "--hook" in sys.argv[1:]
+
+try:
+    _REPO_ROOT = Path(__file__).resolve().parent.parent
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
+
+    from lib.common import (  # noqa: E402
+        detect_git_context,
+        record_event,
+        resolve_repo_root,
+    )
+except BaseException:
+    if _HOOK_MODE:
+        sys.exit(0)
+    raise
+
+_MAX_STDIN_BYTES = 1024 * 1024
+
+
+def _read_optional_stdin() -> str:
+    """Read stdin non-blockingly with a bounded deadline when stdin is not a tty."""
+    try:
+        if sys.stdin is None or sys.stdin.closed or sys.stdin.isatty():
+            return ""
+        try:
+            fd = sys.stdin.fileno()
+        except (io.UnsupportedOperation, AttributeError, OSError):
+            return sys.stdin.read(_MAX_STDIN_BYTES)
+
+        deadline = time.monotonic() + 0.25
+        chunks: list[bytes] = []
+        total = 0
+        while total < _MAX_STDIN_BYTES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                break
+            chunk = os.read(fd, min(65536, _MAX_STDIN_BYTES - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except BaseException:
+        return ""
+
+
+def _extract_exit_code(obj: Any) -> int | None:
+    if not isinstance(obj, dict):
+        return None
+    for key in ("exitCode", "exit_code", "returncode", "return_code", "status"):
+        val = obj.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        if isinstance(val, str) and val.strip().lstrip("-").isdigit():
+            try:
+                return int(val.strip())
+            except ValueError:
+                pass
+    return None
+
+
+def _text_from_value(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, dict):
+        for k in ("message", "stderr", "error", "text", "output", "stdout"):
+            if k in val and val[k]:
+                t = _text_from_value(val[k])
+                if t:
+                    return t
+        try:
+            return json.dumps(val, ensure_ascii=False)[:1000]
+        except Exception:
+            return str(val)[:1000]
+    if isinstance(val, list):
+        parts = [_text_from_value(x) for x in val[:5]]
+        return " | ".join(p for p in parts if p)
+    return str(val).strip()
+
+
+def _parse_hook_payload(raw_stdin: str) -> dict[str, Any]:
+    """Parse Claude, OMP/Pi, or generic hook JSON payloads safely."""
+    raw = raw_stdin.strip()
+    if not raw:
+        return {
+            "is_error": False,
+            "summary": "",
+            "bad_snippet": "",
+            "tool_name": "",
+            "session_id": None,
+            "cwd": None,
+        }
+
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {
+            "is_error": False,
+            "summary": raw[:500],
+            "bad_snippet": "",
+            "tool_name": "",
+            "session_id": None,
+            "cwd": None,
+        }
+
+    if not isinstance(data, dict):
+        return {
+            "is_error": False,
+            "summary": str(data)[:500],
+            "bad_snippet": "",
+            "tool_name": "",
+            "session_id": None,
+            "cwd": None,
+        }
+
+    tool_name = str(data.get("tool_name") or data.get("toolName") or "").strip()
+    tool_input = data.get("tool_input") if "tool_input" in data else data.get("input")
+    tool_response = data.get("tool_response")
+    details = data.get("details")
+    result = data.get("result")
+
+    cwd: str | None = None
+    if isinstance(data.get("cwd"), str) and data["cwd"].strip():
+        cwd = data["cwd"].strip()
+    elif isinstance(tool_input, dict) and isinstance(tool_input.get("cwd"), str):
+        cwd = tool_input["cwd"].strip() or None
+
+    session_id: str | None = None
+    for s_key in ("session_id", "sessionId", "thread_id", "threadId"):
+        s_val = data.get(s_key)
+        if isinstance(s_val, str) and s_val.strip():
+            session_id = s_val.strip()
+            break
+
+    exit_code = _extract_exit_code(data)
+    if exit_code is None:
+        exit_code = _extract_exit_code(details)
+    if exit_code is None:
+        exit_code = _extract_exit_code(tool_response)
+    if exit_code is None:
+        exit_code = _extract_exit_code(result)
+    if exit_code is None and isinstance(result, dict):
+        exit_code = _extract_exit_code(result.get("details"))
+
+    is_error = bool(
+        data.get("is_error") is True
+        or data.get("isError") is True
+        or data.get("ok") is False
+        or (isinstance(tool_response, dict) and tool_response.get("is_error") is True)
+        or (isinstance(result, dict) and result.get("isError") is True)
+        or bool(data.get("error"))
+        or (exit_code is not None and exit_code != 0)
+    )
+
+    err_parts: list[str] = []
+    if data.get("error"):
+        err_parts.append(_text_from_value(data.get("error")))
+    for container in (details, tool_response, result, data):
+        if isinstance(container, dict):
+            for k in ("stderr", "error_summary", "message", "summary"):
+                if container.get(k):
+                    t = _text_from_value(container[k])
+                    if t and t not in err_parts:
+                        err_parts.append(t)
+        elif isinstance(container, str) and container.strip() and is_error:
+            t = container.strip()[:500]
+            if t not in err_parts:
+                err_parts.append(t)
+
+    summary = " | ".join(p for p in err_parts if p)[:1000]
+    if not summary and is_error:
+        prefix = f"[{tool_name}] " if tool_name else ""
+        if exit_code is not None and exit_code != 0:
+            summary = f"{prefix}Tool execution failed with exit code {exit_code}"
+        else:
+            summary = f"{prefix}Tool execution error"
+
+    bad_parts: list[str] = []
+    if tool_name:
+        bad_parts.append(f"tool={tool_name}")
+    if isinstance(tool_input, dict) and tool_input.get("command"):
+        bad_parts.append(f"cmd={tool_input['command']}")
+    elif tool_input:
+        bad_parts.append(_text_from_value(tool_input)[:400])
+    if exit_code is not None:
+        bad_parts.append(f"exit={exit_code}")
+
+    return {
+        "is_error": is_error,
+        "summary": summary,
+        "bad_snippet": " | ".join(p for p in bad_parts if p)[:2000],
+        "tool_name": tool_name,
+        "session_id": session_id,
+        "cwd": cwd,
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="os-capture",
+        description="Capture tool errors or manual engineering lessons into SQLite ledger.",
+    )
+    parser.add_argument(
+        "--hook",
+        action="store_true",
+        help="Read optional hook JSON payload from stdin and record errors fail-open.",
+    )
+    parser.add_argument("--agent", default=None, help="Explicit agent name.")
+    parser.add_argument("--repo-root", default=None, help="Explicit Engineering OS root.")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="With --hook, record even if no error flag/exit code is detected.",
+    )
+
+    subparsers = parser.add_subparsers(dest="subcommand")
+    rec = subparsers.add_parser("record", help="Manually record an engineering event.")
+    rec.add_argument("--summary", required=True, help="Concise error or lesson summary.")
+    rec.add_argument(
+        "--severity",
+        choices=("normal", "invariant"),
+        default="normal",
+        help="Severity level (normal or invariant).",
+    )
+    rec.add_argument("--bad", default="", help="Bad code/command snippet.")
+    rec.add_argument("--good", default="", help="Good/fixed code/command snippet.")
+    rec.add_argument("--trace", default="", help="Optional stacktrace or artifact path.")
+    rec.add_argument("--agent", default=None, help="Explicit agent name.")
+    rec.add_argument("--session", default=None, help="Explicit session ID.")
+    rec.add_argument("--branch", default=None, help="Explicit git branch.")
+    rec.add_argument("--project", default=None, help="Explicit project name.")
+    rec.add_argument("--fingerprint", default=None, help="Explicit normalized fingerprint.")
+    rec.add_argument(
+        "--source",
+        choices=("manual", "hook", "wrapper"),
+        default="manual",
+        help="Event source.",
+    )
+    rec.add_argument("--repo-root", default=None, help="Explicit Engineering OS root.")
+    return parser
+
+
+def _run_hook(args: argparse.Namespace) -> int:
+    raw_stdin = _read_optional_stdin()
+    parsed = _parse_hook_payload(raw_stdin)
+    if not parsed["is_error"] and not args.force:
+        return 0
+
+    summary = parsed["summary"] or (
+        f"Forced hook capture ({parsed['tool_name']})"
+        if parsed["tool_name"]
+        else "Forced hook capture"
+    )
+    repo_root = resolve_repo_root(args.repo_root)
+    project_name, git_branch = detect_git_context(parsed["cwd"])
+
+    record_event(
+        source="hook",
+        summary=summary,
+        severity="normal",
+        bad_snippet=parsed["bad_snippet"],
+        agent_name=args.agent,
+        session_id=parsed["session_id"],
+        git_branch=git_branch,
+        project_name=project_name,
+        repo_root=repo_root,
+        update_metrics=True,
+    )
+    return 0
+
+
+def _run_record(args: argparse.Namespace) -> int:
+    try:
+        repo_root = resolve_repo_root(args.repo_root)
+        fp = record_event(
+            source=args.source,
+            summary=args.summary,
+            severity=args.severity,
+            bad_snippet=args.bad,
+            good_snippet=args.good,
+            trace_path=args.trace,
+            agent_name=args.agent,
+            session_id=args.session,
+            git_branch=args.branch,
+            project_name=args.project,
+            fingerprint=args.fingerprint,
+            repo_root=repo_root,
+            update_metrics=True,
+        )
+    except Exception as exc:
+        print(f"os-capture: failed to record event: {exc}", file=sys.stderr)
+        return 1
+    print(f"Recorded {args.source} event [{args.severity}] fingerprint={fp}")
+    return 0
+
+
+def main() -> int:
+    parser = _build_parser()
+    args = parser.parse_args()
+
+    if args.hook:
+        return _run_hook(args)
+    if args.subcommand == "record":
+        return _run_record(args)
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    if _HOOK_MODE:
+        try:
+            main()
+        except BaseException:
+            pass
+        sys.exit(0)
+    sys.exit(main())

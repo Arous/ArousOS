@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Universal command wrapper that captures non-zero failures into SQLite."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from lib.common import record_event, resolve_repo_root  # noqa: E402
+
+_TAIL_MAX_BYTES = 16384
+
+
+def _print_help() -> None:
+    print(
+        "Usage: os-run [--agent NAME] [--severity normal|invariant] "
+        "[--repo-root PATH] [--] <cmd...>\n\n"
+        "Stream stdout/stderr in real time and record failures (exit != 0) "
+        "to state/events.db."
+    )
+
+
+def _parse_args(argv: list[str]) -> tuple[str | None, str, str | None, list[str]]:
+    agent: str | None = None
+    severity = "normal"
+    repo_root: str | None = None
+
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in ("-h", "--help"):
+            _print_help()
+            sys.exit(0)
+        if tok == "--agent":
+            if i + 1 >= n:
+                raise ValueError("--agent requires a value")
+            agent = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--agent="):
+            agent = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--severity":
+            if i + 1 >= n:
+                raise ValueError("--severity requires a value")
+            severity = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--severity="):
+            severity = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--repo-root":
+            if i + 1 >= n:
+                raise ValueError("--repo-root requires a value")
+            repo_root = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--repo-root="):
+            repo_root = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok.startswith("-"):
+            raise ValueError(f"Unknown os-run option: {tok}")
+        break
+
+    if severity not in ("normal", "invariant"):
+        raise ValueError(f"Invalid --severity '{severity}' (expected normal or invariant)")
+
+    cmd = argv[i:]
+    return agent, severity, repo_root, cmd
+
+
+def _pump_stream(pipe: Any, target_stream: Any, tail_buf: bytearray) -> None:
+    """Stream chunks from child pipe to parent stream while keeping a bounded tail."""
+    try:
+        fd = pipe.fileno()
+        out_buf = getattr(target_stream, "buffer", None)
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            if out_buf is not None:
+                out_buf.write(chunk)
+                out_buf.flush()
+            else:
+                target_stream.write(chunk.decode("utf-8", errors="replace"))
+                target_stream.flush()
+
+            tail_buf.extend(chunk)
+            if len(tail_buf) > _TAIL_MAX_BYTES:
+                del tail_buf[: len(tail_buf) - _TAIL_MAX_BYTES]
+    except OSError:
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
+def _safe_record_failure(
+    *,
+    cmd: list[str],
+    returncode: int,
+    stderr_tail: bytes,
+    stdout_tail: bytes,
+    agent: str | None,
+    severity: str,
+    repo_root: str | None,
+) -> None:
+    try:
+        cmd_str = shlex.join(cmd)
+        err_text = stderr_tail.decode("utf-8", errors="replace").strip()
+        if not err_text:
+            err_text = stdout_tail.decode("utf-8", errors="replace").strip()
+
+        tail_lines = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
+        snippet = tail_lines[-1] if tail_lines else f"exit code {returncode}"
+        summary = f"{cmd[0]} failed (exit {returncode}): {snippet}"
+        bad_snippet = f"$ {cmd_str}\n{err_text[-2000:]}".strip()
+
+        record_event(
+            source="wrapper",
+            summary=summary,
+            severity=severity,
+            bad_snippet=bad_snippet,
+            agent_name=agent,
+            repo_root=resolve_repo_root(repo_root),
+            update_metrics=True,
+        )
+    except BaseException:
+        pass
+
+
+def main() -> int:
+    try:
+        agent, severity, repo_root, cmd = _parse_args(sys.argv[1:])
+    except ValueError as exc:
+        print(f"os-run: {exc}", file=sys.stderr)
+        _print_help()
+        return 2
+
+    if not cmd:
+        print("os-run: missing command to execute", file=sys.stderr)
+        _print_help()
+        return 2
+
+    stderr_tail = bytearray()
+    stdout_tail = bytearray()
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        msg = f"os-run: command not found: {cmd[0]}\n"
+        sys.stderr.write(msg)
+        sys.stderr.flush()
+        _safe_record_failure(
+            cmd=cmd,
+            returncode=127,
+            stderr_tail=msg.encode("utf-8"),
+            stdout_tail=b"",
+            agent=agent,
+            severity=severity,
+            repo_root=repo_root,
+        )
+        return 127
+    except OSError as exc:
+        msg = f"os-run: failed to launch {cmd[0]}: {exc}\n"
+        sys.stderr.write(msg)
+        sys.stderr.flush()
+        _safe_record_failure(
+            cmd=cmd,
+            returncode=126,
+            stderr_tail=msg.encode("utf-8"),
+            stdout_tail=b"",
+            agent=agent,
+            severity=severity,
+            repo_root=repo_root,
+        )
+        return 126
+
+    t_out = threading.Thread(
+        target=_pump_stream, args=(proc.stdout, sys.stdout, stdout_tail), daemon=True
+    )
+    t_err = threading.Thread(
+        target=_pump_stream, args=(proc.stderr, sys.stderr, stderr_tail), daemon=True
+    )
+    t_out.start()
+    t_err.start()
+
+    returncode = proc.wait()
+    t_out.join()
+    t_err.join()
+
+    exit_code = 128 + abs(returncode) if returncode < 0 else returncode
+    if exit_code != 0:
+        _safe_record_failure(
+            cmd=cmd,
+            returncode=exit_code,
+            stderr_tail=bytes(stderr_tail),
+            stdout_tail=bytes(stdout_tail),
+            agent=agent,
+            severity=severity,
+            repo_root=repo_root,
+        )
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

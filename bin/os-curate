@@ -1,0 +1,1371 @@
+#!/usr/bin/env python3
+"""2-Stage Nightly Curator: 0-token SQLite/Doc-Rot Stage 1 + isolated worktree Stage 2."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+_REPO_HINT = Path(__file__).resolve().parent.parent
+if str(_REPO_HINT) not in sys.path:
+    sys.path.insert(0, str(_REPO_HINT))
+
+from lib.common import (  # noqa: E402
+    connect_db,
+    git_run,
+    resolve_repo_root,
+    write_atomic_if_changed,
+    write_live_metrics,
+)
+
+_SEMVER_RE = re.compile(r"(>=|<=|>|<|==|~=)?\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})$")
+_SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _resolve_lock_path() -> Path:
+    uid = os.getuid()
+    candidates = [
+        Path.home() / ".config" / "engineering-os" / "run",
+        Path(tempfile.gettempdir()) / f"engineering-os-{uid}",
+    ]
+    for lock_dir in candidates:
+        try:
+            lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            st = os.lstat(lock_dir)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != uid:
+                continue
+            os.chmod(lock_dir, 0o700)
+            return lock_dir / "os-curate.lock"
+        except OSError:
+            continue
+    raise RuntimeError("Unable to create a secure per-user lock directory for os-curate.")
+
+
+def _acquire_lock() -> int | None:
+    lock_path = _resolve_lock_path()
+    uid = os.getuid()
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+            raise RuntimeError(f"Unsafe lock file ownership/type at {lock_path}")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        return fd
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EAGAIN, errno.EACCES):
+            return None
+        raise
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _resolve_git_common_dir(repo_root: Path) -> Path | None:
+    res = git_run(repo_root, ["rev-parse", "--git-common-dir"])
+    if res.returncode == 0 and res.stdout.strip():
+        raw = Path(res.stdout.strip())
+        return raw if raw.is_absolute() else (repo_root / raw).resolve()
+    fallback = repo_root / ".git"
+    return fallback if fallback.is_dir() else None
+
+
+def _proposals_dir(repo_root: Path) -> Path | None:
+    git_dir = _resolve_git_common_dir(repo_root)
+    if git_dir is None:
+        return None
+    return git_dir / "os-curate-proposals"
+
+
+def _proposal_path(proposals_dir: Path, branch: str) -> Path:
+    digest = hashlib.sha256(branch.encode("utf-8")).hexdigest()[:16]
+    safe_branch = re.sub(r"[^A-Za-z0-9._-]+", "_", branch).strip("_")
+    return proposals_dir / f"{safe_branch}-{digest}.json"
+
+
+def _load_pending_proposals(repo_root: Path) -> list[dict[str, Any]]:
+    pdir = _proposals_dir(repo_root)
+    if pdir is None or not pdir.is_dir():
+        return []
+    active_branches = set(
+        git_run(
+            repo_root,
+            ["for-each-ref", "--format=%(refname:short)", "refs/heads/curate/"],
+        ).stdout.splitlines()
+    )
+    proposals: list[dict[str, Any]] = []
+    for pfile in sorted(pdir.glob("*.json")):
+        try:
+            data = json.loads(pfile.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and data.get("branch") in active_branches:
+            proposals.append(data)
+    return proposals
+
+
+def _parse_version_tuple(raw: str) -> tuple[str, tuple[int, ...]] | None:
+    m = _SEMVER_RE.search(raw.strip())
+    if not m:
+        return None
+    op = m.group(1) or ">="
+    parts = [int(m.group(2))]
+    parts.append(int(m.group(3)) if m.group(3) is not None else 0)
+    if m.group(4) is not None:
+        parts.append(int(m.group(4)))
+    return (op, tuple(parts))
+
+
+def _pad_ver(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    width = max(len(a), len(b))
+    return (a + (0,) * (width - len(a)), b + (0,) * (width - len(b)))
+
+
+def _cmp_version(actual: tuple[int, ...], op: str, target: tuple[int, ...]) -> bool:
+    a, t = _pad_ver(actual, target)
+    if op == ">=":
+        return a >= t
+    if op == ">":
+        return a > t
+    if op == "<=":
+        return a <= t
+    if op == "<":
+        return a < t
+    if op == "==":
+        return a == t
+    if op == "~=":
+        return a >= t and a[:1] == t[:1]
+    return False
+
+
+def _load_repo_versions(repo_root: Path) -> tuple[tuple[int, ...] | None, dict[str, tuple[int, ...]]]:
+    """Load declared Python minimum version and package versions from pyproject.toml / package.json."""
+    py_ver: tuple[int, ...] | None = None
+    pkg_vers: dict[str, tuple[int, ...]] = {}
+
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            project = data.get("project", {}) if isinstance(data, dict) else {}
+            req_py = str(project.get("requires-python", "") or "")
+            parsed = _parse_version_tuple(req_py)
+            if parsed is not None:
+                py_ver = parsed[1]
+
+            deps: list[str] = []
+            raw_deps = project.get("dependencies", [])
+            if isinstance(raw_deps, list):
+                deps.extend(str(d) for d in raw_deps)
+            opt_deps = project.get("optional-dependencies", {})
+            if isinstance(opt_deps, dict):
+                for group in opt_deps.values():
+                    if isinstance(group, list):
+                        deps.extend(str(d) for d in group)
+            for dep in deps:
+                m = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*(.*)$", dep)
+                if m:
+                    p = _parse_version_tuple(m.group(2))
+                    if p is not None:
+                        pkg_vers[m.group(1).lower()] = p[1]
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+
+    if py_ver is None:
+        py_ver_file = repo_root / ".python-version"
+        if py_ver_file.is_file():
+            try:
+                parsed = _parse_version_tuple(py_ver_file.read_text(encoding="utf-8").strip())
+                if parsed is not None:
+                    py_ver = parsed[1]
+            except OSError:
+                pass
+
+    pkg_json = repo_root / "package.json"
+    if pkg_json.is_file():
+        try:
+            pdata = json.loads(pkg_json.read_text(encoding="utf-8"))
+            if isinstance(pdata, dict):
+                engines = pdata.get("engines", {})
+                if isinstance(engines, dict) and engines.get("node"):
+                    parsed = _parse_version_tuple(str(engines["node"]))
+                    if parsed is not None:
+                        pkg_vers["node"] = parsed[1]
+                for section in ("dependencies", "devDependencies", "peerDependencies"):
+                    sec = pdata.get(section, {})
+                    if isinstance(sec, dict):
+                        for name, spec in sec.items():
+                            parsed = _parse_version_tuple(str(spec))
+                            if parsed is not None:
+                                pkg_vers[str(name).lower()] = parsed[1]
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return (py_ver, pkg_vers)
+
+
+def _parse_rule_metadata(md_path: Path) -> dict[str, Any]:
+    """Extract rule_id, fingerprint, valid_from, valid_until, delete_cond, and referenced_paths."""
+    meta: dict[str, Any] = {
+        "rule_id": md_path.stem,
+        "fingerprint": "",
+        "valid_from": "",
+        "valid_until": "",
+        "delete_cond": "",
+        "referenced_paths": [],
+    }
+    try:
+        lines = md_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return meta
+
+    scan_lines = lines
+    if lines and lines[0].strip() == "---":
+        for idx in range(1, min(len(lines), 60)):
+            if lines[idx].strip() == "---":
+                scan_lines = lines[1:idx]
+                break
+    else:
+        scan_lines = lines[:35]
+
+    current_list_key: str | None = None
+    for raw_line in scan_lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if current_list_key and stripped.startswith("- "):
+            val = stripped[2:].strip().strip("\"'")
+            if val:
+                meta[current_list_key].append(val)
+            continue
+        current_list_key = None
+        m = re.match(r"^(?:-\s*\*\*)?([A-Za-z0-9_]+)(?:\*\*)?\s*:\s*(.*)$", stripped)
+        if not m:
+            continue
+        key = m.group(1).strip().lower()
+        val = m.group(2).strip().strip("\"'")
+        if key in ("rule_id", "fingerprint", "valid_from", "valid_until", "delete_cond"):
+            meta[key] = val
+        elif key == "referenced_paths":
+            if not val:
+                current_list_key = "referenced_paths"
+            elif val.startswith("[") and val.endswith("]"):
+                inner = val[1:-1]
+                meta["referenced_paths"] = [
+                    p.strip().strip("\"'") for p in inner.split(",") if p.strip().strip("\"'")
+                ]
+            else:
+                meta["referenced_paths"] = [
+                    p.strip().strip("\"'") for p in val.split(",") if p.strip().strip("\"'")
+                ]
+    return meta
+
+
+def _evaluate_delete_cond(
+    cond_raw: str,
+    repo_root: Path,
+    py_ver: tuple[int, ...] | None,
+    pkg_vers: dict[str, tuple[int, ...]],
+    today_str: str,
+    meta: dict[str, Any],
+    conn: sqlite3.Connection,
+) -> str | None:
+    if not cond_raw:
+        return None
+
+    for part in re.split(r"[;&]+", cond_raw):
+        cond = part.strip()
+        if not cond:
+            continue
+
+        if cond == "events_cleared":
+            fp = str(meta.get("fingerprint", "") or "").strip()
+            if not fp:
+                row = conn.execute(
+                    "SELECT fingerprint FROM rule_registry WHERE rule_id = ?",
+                    (meta.get("rule_id", ""),),
+                ).fetchone()
+                if row is not None:
+                    fp = str(row["fingerprint"] or "").strip()
+            if fp:
+                hg = conn.execute(
+                    "SELECT target_file FROM rule_registry WHERE fingerprint = ? AND tier_type = 'hard_gate'",
+                    (fp,),
+                ).fetchone()
+                if hg is not None and (repo_root / str(hg["target_file"])).is_file():
+                    return f"superseded by hard_gate {hg['target_file']}"
+
+                valid_from = str(meta.get("valid_from", "") or "").strip()
+                if _DATE_RE.match(valid_from):
+                    cutoff = (date.fromisoformat(today_str) - timedelta(days=90)).isoformat()
+                    if valid_from <= cutoff:
+                        cnt_row = conn.execute(
+                            "SELECT COUNT(*) AS cnt FROM events WHERE fingerprint = ? "
+                            "AND created_at >= datetime('now', '-90 days') "
+                            "AND curation_state IN ('open', 'staged')",
+                            (fp,),
+                        ).fetchone()
+                        if cnt_row is not None and int(cnt_row["cnt"]) == 0:
+                            return "events_cleared (>90d inactive)"
+            continue
+
+        m_date = re.match(r"^date\s*(>=|>)\s*(\d{4}-\d{2}-\d{2})$", cond)
+        if m_date:
+            op, target_date = m_date.group(1), m_date.group(2)
+            if (op == ">=" and today_str >= target_date) or (op == ">" and today_str > target_date):
+                return f"delete_cond {cond} satisfied (today={today_str})"
+            continue
+
+        m_missing = re.match(r"^(?:missing|file_missing)\s*:\s*(.+)$", cond)
+        if m_missing:
+            rel = m_missing.group(1).strip()
+            if rel and not (repo_root / rel).exists():
+                return f"delete_cond {cond} (missing {rel})"
+            continue
+
+        m_ver = re.match(r"^([A-Za-z0-9_.-]+)\s*(>=|<=|>|<|==|~=)\s*v?(\d+(?:\.\d+)*)$", cond)
+        if m_ver:
+            pkg = m_ver.group(1).lower()
+            op = m_ver.group(2)
+            parsed = _parse_version_tuple(f"{op}{m_ver.group(3)}")
+            if parsed is None:
+                continue
+            target_ver = parsed[1]
+            if pkg in ("python", "python3"):
+                if py_ver is not None and _cmp_version(py_ver, op, target_ver):
+                    return f"delete_cond {cond} satisfied by repo python {'.'.join(map(str, py_ver))}"
+            elif pkg in pkg_vers and _cmp_version(pkg_vers[pkg], op, target_ver):
+                return (
+                    f"delete_cond {cond} satisfied by repo {pkg} "
+                    f"{'.'.join(map(str, pkg_vers[pkg]))}"
+                )
+
+    return None
+
+
+def _detect_doc_rot(repo_root: Path, conn: sqlite3.Connection) -> list[dict[str, str]]:
+    """Detect stale soft rules via delete_cond, referenced_paths, and valid_until."""
+    today_str = date.today().isoformat()
+    py_ver, pkg_vers = _load_repo_versions(repo_root)
+    items: list[dict[str, str]] = []
+    seen_paths: set[str] = set()
+
+    pending_rot_paths: set[str] = set()
+    for prop in _load_pending_proposals(repo_root):
+        for rel in prop.get("doc_rot_paths", []):
+            pending_rot_paths.add(str(rel))
+
+    rules_dir = repo_root / "global" / "rules"
+    if rules_dir.is_dir():
+        for md_path in sorted(rules_dir.glob("*.md")):
+            relpath = md_path.relative_to(repo_root).as_posix()
+            if relpath in pending_rot_paths:
+                continue
+            meta = _parse_rule_metadata(md_path)
+            reason: str | None = None
+
+            valid_until = str(meta.get("valid_until", "") or "").strip()
+            if _DATE_RE.match(valid_until) and today_str > valid_until:
+                reason = f"valid_until {valid_until} expired"
+
+            if reason is None:
+                ref_paths = [p for p in meta.get("referenced_paths", []) if p]
+                if ref_paths and all(not (repo_root / p).exists() for p in ref_paths):
+                    reason = f"referenced_paths missing ({', '.join(ref_paths)})"
+
+            if reason is None and md_path.name != "global-base.md":
+                reason = _evaluate_delete_cond(
+                    str(meta.get("delete_cond", "")),
+                    repo_root,
+                    py_ver,
+                    pkg_vers,
+                    today_str,
+                    meta,
+                    conn,
+                )
+
+            if reason is not None:
+                seen_paths.add(relpath)
+                items.append(
+                    {
+                        "relpath": relpath,
+                        "rule_id": str(meta.get("rule_id", md_path.stem)),
+                        "reason": reason,
+                    }
+                )
+
+    rows = conn.execute(
+        "SELECT rule_id, target_file, valid_from, valid_until, delete_cond, fingerprint "
+        "FROM rule_registry"
+    ).fetchall()
+    for row in rows:
+        target_rel = str(row["target_file"] or "").strip()
+        if not target_rel or target_rel in seen_paths or target_rel in pending_rot_paths:
+            continue
+        target_abs = repo_root / target_rel
+        if not target_abs.is_file():
+            continue
+        valid_until = str(row["valid_until"] or "").strip()
+        if _DATE_RE.match(valid_until) and today_str > valid_until:
+            seen_paths.add(target_rel)
+            items.append(
+                {
+                    "relpath": target_rel,
+                    "rule_id": str(row["rule_id"]),
+                    "reason": f"rule_registry.valid_until {valid_until} expired",
+                }
+            )
+            continue
+        reason = _evaluate_delete_cond(
+            str(row["delete_cond"] or ""),
+            repo_root,
+            py_ver,
+            pkg_vers,
+            today_str,
+            {
+                "rule_id": str(row["rule_id"]),
+                "fingerprint": str(row["fingerprint"] or ""),
+                "valid_from": str(row["valid_from"] or ""),
+            },
+            conn,
+        )
+        if reason is not None:
+            seen_paths.add(target_rel)
+            items.append(
+                {
+                    "relpath": target_rel,
+                    "rule_id": str(row["rule_id"]),
+                    "reason": reason,
+                }
+            )
+
+    return items
+
+
+def _make_slug(fingerprint: str, summary: str) -> str:
+    prefix = fingerprint.split(":", 1)[0]
+    fp_hash = fingerprint.split(":", 1)[1][:6] if ":" in fingerprint else "000000"
+    words = _SLUG_CLEAN_RE.sub("_", f"{prefix}_{summary.lower()}").strip("_")
+    trimmed = words[:32].strip("_") or "rule"
+    if trimmed[0].isdigit():
+        trimmed = f"r_{trimmed}"
+    return f"{trimmed}_{fp_hash}"
+
+
+def _extract_ast_rules(bad_snippet: str, summary: str) -> dict[str, Any]:
+    """Derive deterministic Python AST / pattern detection criteria from error evidence."""
+    combined = f"{summary}\n{bad_snippet}"
+    lower = combined.lower()
+
+    forbidden_calls: list[str] = []
+    for candidate in (
+        "eval",
+        "exec",
+        "os.system",
+        "os.popen",
+        "pickle.loads",
+        "pickle.load",
+        "yaml.load",
+        "yaml.unsafe_load",
+        "marshal.loads",
+        "mktemp",
+        "tempfile.mktemp",
+    ):
+        if re.search(rf"\b{re.escape(candidate)}\b", lower):
+            forbidden_calls.append(candidate)
+
+    check_shell_true = "shell=true" in lower.replace(" ", "")
+    check_bare_except = "bare except" in lower or bool(re.search(r"\bexcept\s*:", combined))
+    check_mutable_default = "mutable default" in lower
+
+    forbidden_imports: list[str] = []
+    for m in re.finditer(r"\b(?:import|from)\s+([A-Za-z_][A-Za-z0-9_.]*)", bad_snippet):
+        mod = m.group(1)
+        if mod not in ("typing", "pathlib", "os", "sys", "json", "re"):
+            forbidden_imports.append(mod)
+
+    if bad_snippet.strip():
+        try:
+            tree = ast.parse(bad_snippet)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name):
+                        forbidden_calls.append(node.func.id)
+                    elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                        forbidden_calls.append(f"{node.func.value.id}.{node.func.attr}")
+                elif isinstance(node, ast.ExceptHandler) and node.type is None:
+                    check_bare_except = True
+                elif isinstance(node, ast.FunctionDef):
+                    for d in node.args.defaults:
+                        if isinstance(d, (ast.List, ast.Dict, ast.Set)):
+                            check_mutable_default = True
+        except SyntaxError:
+            pass
+
+    forbidden_patterns: list[str] = []
+    has_ast_rule = bool(
+        forbidden_calls
+        or forbidden_imports
+        or check_shell_true
+        or check_bare_except
+        or check_mutable_default
+    )
+    if not has_ast_rule:
+        for line in bad_snippet.splitlines():
+            cleaned = line.strip()
+            if len(cleaned) >= 6:
+                forbidden_patterns.append(cleaned[:120])
+        if not forbidden_patterns:
+            for tick in re.findall(r"`([^`\n]{4,80})`", summary):
+                forbidden_patterns.append(tick.strip())
+        if not forbidden_patterns:
+            for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)\b", summary):
+                forbidden_patterns.append(m.group(1))
+        if not forbidden_patterns:
+            summary_tok = " ".join(summary.strip().split())
+            if len(summary_tok) >= 8:
+                forbidden_patterns.append(summary_tok[:80])
+
+    return {
+        "forbidden_calls": sorted(set(forbidden_calls))[:6],
+        "forbidden_imports": sorted(set(forbidden_imports))[:6],
+        "forbidden_patterns": sorted(set(forbidden_patterns))[:5],
+        "check_shell_true": check_shell_true,
+        "check_bare_except": check_bare_except,
+        "check_mutable_default": check_mutable_default,
+    }
+
+
+def _synthesize_hard_gate_py(
+    *,
+    rule_id: str,
+    fingerprint: str,
+    summary: str,
+    bad_snippet: str,
+    good_snippet: str,
+) -> str:
+    criteria = _extract_ast_rules(bad_snippet, summary)
+    doc_summary = summary.strip().splitlines()[0][:120] if summary.strip() else rule_id
+    bad_example = (bad_snippet or summary).strip()[:400]
+    good_example = (good_snippet or "Follow safe alternative.").strip()[:400]
+
+    code = (
+        "#!/usr/bin/env python3\n"
+        '"""Auto-generated AST Hard Gate detector."""\n\n'
+        "from __future__ import annotations\n\n"
+        "import argparse\n"
+        "import ast\n"
+        "import json\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from typing import Any\n\n"
+        f"RULE_ID = {rule_id!r}\n"
+        f"FINGERPRINT = {fingerprint!r}\n"
+        f"SUMMARY = {doc_summary!r}\n"
+        f"BAD_EXAMPLE = {bad_example!r}\n"
+        f"GOOD_EXAMPLE = {good_example!r}\n"
+        f"FORBIDDEN_CALLS = frozenset({tuple(criteria['forbidden_calls'])!r})\n"
+        f"FORBIDDEN_IMPORTS = frozenset({tuple(criteria['forbidden_imports'])!r})\n"
+        f"FORBIDDEN_PATTERNS = tuple({tuple(criteria['forbidden_patterns'])!r})\n"
+        f"CHECK_SHELL_TRUE = {criteria['check_shell_true']!r}\n"
+        f"CHECK_BARE_EXCEPT = {criteria['check_bare_except']!r}\n"
+        f"CHECK_MUTABLE_DEFAULT = {criteria['check_mutable_default']!r}\n\n"
+        "class _Detector(ast.NodeVisitor):\n"
+        "    def __init__(self, filepath: str) -> None:\n"
+        "        self.filepath = filepath\n"
+        "        self.violations: list[dict[str, Any]] = []\n\n"
+        "    def _record(self, node: ast.AST, message: str) -> None:\n"
+        "        self.violations.append(\n"
+        "            {\n"
+        '                "rule_id": RULE_ID,\n'
+        '                "fingerprint": FINGERPRINT,\n'
+        '                "file": self.filepath,\n'
+        '                "line": getattr(node, "lineno", 1),\n'
+        '                "message": message,\n'
+        "            }\n"
+        "        )\n\n"
+        "    def visit_Call(self, node: ast.Call) -> None:\n"
+        '        name = ""\n'
+        "        if isinstance(node.func, ast.Name):\n"
+        "            name = node.func.id\n"
+        "        elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):\n"
+        '            name = f"{node.func.value.id}.{node.func.attr}"\n'
+        "        if name in FORBIDDEN_CALLS:\n"
+        '            self._record(node, f"Forbidden call {name!r} ({SUMMARY})")\n'
+        "        if CHECK_SHELL_TRUE:\n"
+        "            for kw in node.keywords:\n"
+        '                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:\n'
+        '                    self._record(node, f"Forbidden shell=True call ({SUMMARY})")\n'
+        "        self.generic_visit(node)\n\n"
+        "    def visit_Import(self, node: ast.Import) -> None:\n"
+        "        for alias in node.names:\n"
+        "            if alias.name in FORBIDDEN_IMPORTS:\n"
+        '                self._record(node, f"Forbidden import {alias.name!r} ({SUMMARY})")\n'
+        "        self.generic_visit(node)\n\n"
+        "    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:\n"
+        "        if node.module and node.module in FORBIDDEN_IMPORTS:\n"
+        '            self._record(node, f"Forbidden import from {node.module!r} ({SUMMARY})")\n'
+        "        self.generic_visit(node)\n\n"
+        "    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:\n"
+        "        if CHECK_BARE_EXCEPT and node.type is None:\n"
+        '            self._record(node, f"Bare except handler forbidden ({SUMMARY})")\n'
+        "        self.generic_visit(node)\n\n"
+        "    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:\n"
+        "        if CHECK_MUTABLE_DEFAULT:\n"
+        "            for default in node.args.defaults:\n"
+        "                if isinstance(default, (ast.List, ast.Dict, ast.Set)):\n"
+        '                    self._record(node, f"Mutable default argument forbidden ({SUMMARY})")\n'
+        "        self.generic_visit(node)\n\n"
+        "    def visit_Constant(self, node: ast.Constant) -> None:\n"
+        "        if FORBIDDEN_PATTERNS and isinstance(node.value, str):\n"
+        "            for pat in FORBIDDEN_PATTERNS:\n"
+        "                if pat in node.value:\n"
+        '                    self._record(node, f"Forbidden pattern {pat!r} ({SUMMARY})")\n'
+        "        self.generic_visit(node)\n\n"
+        "def _scan_source_patterns(filepath: str, source: str) -> list[dict[str, Any]]:\n"
+        "    if not FORBIDDEN_PATTERNS:\n"
+        "        return []\n"
+        "    hits: list[dict[str, Any]] = []\n"
+        "    for lineno, line in enumerate(source.splitlines(), start=1):\n"
+        "        stripped = line.strip()\n"
+        '        if not stripped or stripped.startswith("#"):\n'
+        "            continue\n"
+        "        for pat in FORBIDDEN_PATTERNS:\n"
+        "            if pat in stripped:\n"
+        "                hits.append(\n"
+        "                    {\n"
+        '                        "rule_id": RULE_ID,\n'
+        '                        "fingerprint": FINGERPRINT,\n'
+        '                        "file": filepath,\n'
+        '                        "line": lineno,\n'
+        '                        "message": f"Forbidden pattern {pat!r} ({SUMMARY})",\n'
+        "                    }\n"
+        "                )\n"
+        "    return hits\n\n"
+        "def _iter_py_files(paths: list[str]) -> list[Path]:\n"
+        "    result: list[Path] = []\n"
+        '    for raw in paths or ["."]:\n'
+        "        p = Path(raw)\n"
+        '        if p.is_file() and p.suffix == ".py":\n'
+        "            result.append(p)\n"
+        "        elif p.is_dir():\n"
+        '            for child in sorted(p.rglob("*.py")):\n'
+        '                if any(part.startswith(".") or part == "__pycache__" for part in child.parts):\n'
+        "                    continue\n"
+        '                if "gates/detectors/auto_" in child.as_posix():\n'
+        "                    continue\n"
+        "                result.append(child)\n"
+        "    return result\n\n"
+        "def scan_paths(paths: list[str]) -> list[dict[str, Any]]:\n"
+        "    violations: list[dict[str, Any]] = []\n"
+        "    for py_file in _iter_py_files(paths):\n"
+        "        try:\n"
+        '            source = py_file.read_text(encoding="utf-8")\n'
+        "            tree = ast.parse(source, filename=str(py_file))\n"
+        "        except (OSError, SyntaxError):\n"
+        "            continue\n"
+        "        visitor = _Detector(str(py_file))\n"
+        "        visitor.visit(tree)\n"
+        "        if visitor.violations:\n"
+        "            violations.extend(visitor.violations)\n"
+        "        elif FORBIDDEN_PATTERNS:\n"
+        "            violations.extend(_scan_source_patterns(str(py_file), source))\n"
+        "    return violations\n\n"
+        "def main() -> int:\n"
+        '    parser = argparse.ArgumentParser(description=f"Hard Gate detector for {RULE_ID}")\n'
+        '    parser.add_argument("paths", nargs="*", help="Files or directories to scan (default: .)")\n'
+        '    parser.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON output.")\n'
+        "    args = parser.parse_args()\n\n"
+        "    violations = scan_paths(args.paths)\n"
+        "    if args.json_output:\n"
+        '        print(json.dumps({"rule_id": RULE_ID, "violations": violations}, indent=2))\n'
+        "    else:\n"
+        "        for item in violations:\n"
+        "            print(f\"{item['file']}:{item['line']}: [{item['rule_id']}] {item['message']}\")\n"
+        "    return 1 if violations else 0\n\n"
+        'if __name__ == "__main__":\n'
+        "    sys.exit(main())\n"
+    )
+    ast.parse(code)
+    return code
+
+
+def _validate_ast_only_detector(source: str) -> bool:
+    """Statically verify generated detector compiles, uses stdlib only, and defines main/scanner."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+
+    has_main = False
+    has_detector_fn = False
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.ClassDef, ast.Assign, ast.AnnAssign)):
+            pass
+        elif isinstance(node, ast.FunctionDef):
+            if node.name == "main":
+                has_main = True
+            if any(tok in node.name for tok in ("scan", "check", "detect")):
+                has_detector_fn = True
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            pass
+        elif isinstance(node, ast.If):
+            pass
+        else:
+            return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(a.name.split(".", 1)[0] not in sys.stdlib_module_names for a in node.names):
+                return False
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module.split(".", 1)[0] not in sys.stdlib_module_names:
+                return False
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec", "__import__"):
+                return False
+
+    return has_main and has_detector_fn
+
+
+def _try_uvx_autofa(
+    *,
+    wt_path: Path,
+    rule_id: str,
+    fingerprint: str,
+    summary: str,
+    bad_snippet: str,
+    good_snippet: str,
+) -> str | None:
+    if not shutil.which("uvx"):
+        return None
+    prompt = json.dumps(
+        {
+            "rule_id": rule_id,
+            "fingerprint": fingerprint,
+            "summary": summary,
+            "bad": bad_snippet,
+            "good": good_snippet,
+        }
+    )
+    try:
+        proc = subprocess.run(
+            ["uvx", "autofa", "--stdin"],
+            input=prompt,
+            cwd=str(wt_path),
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    candidate = proc.stdout.strip() + "\n"
+    if not _validate_ast_only_detector(candidate):
+        return None
+    return candidate
+
+
+def _try_headless_soft_rule(
+    *,
+    wt_path: Path,
+    rule_id: str,
+    fingerprint: str,
+    summary: str,
+    bad_snippet: str,
+    good_snippet: str,
+    today_str: str,
+) -> str | None:
+    chain_raw = os.environ.get("OS_HEADLESS_CHAIN", "claude,codex,omp,pi,agy")
+    prompt = (
+        "Produce ONLY a concise Markdown engineering rule with YAML frontmatter "
+        f"(rule_id: {rule_id}, fingerprint: {fingerprint}, valid_from: {today_str}, "
+        "delete_cond: events_cleared) and Bad/Good sections for:\n"
+        f"Summary: {summary}\nBad: {bad_snippet}\nGood: {good_snippet}\n"
+    )
+    cmd_map: dict[str, list[str]] = {
+        "claude": ["claude", "-p", "--no-session-persistence", "--tools", "", prompt],
+        "codex": ["codex", "exec", "-s", "read-only", "--ephemeral", "-C", str(wt_path), prompt],
+        "omp": [
+            "omp",
+            "-p",
+            "--no-session",
+            "--no-extensions",
+            "--no-skills",
+            "--no-lsp",
+            "--tools=",
+            "--cwd",
+            str(wt_path),
+            prompt,
+        ],
+        "pi": [
+            "pi",
+            "-p",
+            "--no-session",
+            "--no-extensions",
+            "--no-skills",
+            "--tools=read,grep,glob",
+            prompt,
+        ],
+    }
+    for raw_tool in chain_raw.split(","):
+        tool = raw_tool.strip()
+        if tool not in cmd_map or not shutil.which(tool):
+            continue
+        try:
+            proc = subprocess.run(
+                cmd_map[tool],
+                cwd=str(wt_path),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        out = proc.stdout.strip()
+        if proc.returncode == 0 and "rule_id:" in out and "delete_cond:" in out:
+            return out + "\n"
+    return None
+
+
+def _synthesize_soft_rule_md(
+    *,
+    rule_id: str,
+    fingerprint: str,
+    summary: str,
+    bad_snippet: str,
+    good_snippet: str,
+    today_str: str,
+    distinct_hits: int,
+    agents_involved: str,
+    os_involved: str,
+) -> str:
+    clean_summary = " ".join(summary.strip().split())[:200] or rule_id
+    bad_body = (bad_snippet or clean_summary).strip()
+    good_body = (good_snippet or "Validate and fix root cause before re-running via os-run.").strip()
+    return (
+        "---\n"
+        f"rule_id: {rule_id}\n"
+        f"fingerprint: {fingerprint}\n"
+        f"valid_from: {today_str}\n"
+        "delete_cond: events_cleared\n"
+        "---\n\n"
+        f"# Auto Rule: {clean_summary[:72]}\n\n"
+        f"- **Fingerprint:** `{fingerprint}`\n"
+        f"- **Observed Across:** {distinct_hits} distinct sessions/branches "
+        f"({agents_involved or 'unknown'} on {os_involved or 'unknown'})\n"
+        f"- **Guidance:** Avoid repeating `{clean_summary}`.\n\n"
+        "## Bad\n\n"
+        "```text\n"
+        f"{bad_body}\n"
+        "```\n\n"
+        "## Good\n\n"
+        "```text\n"
+        f"{good_body}\n"
+        "```\n"
+    )
+
+
+def _ssotize_anti_patterns(
+    anti_patterns_path: Path,
+    *,
+    rule_id: str,
+    fingerprint: str,
+    summary: str,
+    bad_snippet: str,
+    good_snippet: str,
+) -> None:
+    if anti_patterns_path.is_file():
+        existing = anti_patterns_path.read_text(encoding="utf-8")
+    else:
+        existing = "# Anti-Patterns Registry\n\nShared failure patterns distilled from nightly curation.\n"
+
+    if fingerprint in existing or rule_id in existing:
+        return
+
+    clean_summary = " ".join(summary.strip().split())[:200] or rule_id
+    bad_body = (bad_snippet or clean_summary).strip()
+    good_body = (good_snippet or "Verify root cause and pass os-run cleanly.").strip()
+    entry = (
+        f"\n## {rule_id} (`{fingerprint}`)\n\n"
+        f"- **Summary:** {clean_summary}\n\n"
+        "### Bad\n"
+        "```text\n"
+        f"{bad_body}\n"
+        "```\n\n"
+        "### Good\n"
+        "```text\n"
+        f"{good_body}\n"
+        "```\n"
+    )
+    if not existing.endswith("\n"):
+        existing += "\n"
+    write_atomic_if_changed(anti_patterns_path, existing + entry)
+
+
+def _unique_curate_branch(repo_root: Path, conn: sqlite3.Connection | None = None) -> str:
+    base = f"curate/{datetime.now().strftime('%Y-%m-%d-%H%M')}"
+    candidate = base
+    suffix = 2
+    while True:
+        git_hit = (
+            git_run(repo_root, ["show-ref", "--verify", f"refs/heads/{candidate}"]).returncode == 0
+        )
+        db_hit = False
+        if conn is not None:
+            row = conn.execute(
+                "SELECT 1 FROM rule_registry WHERE pr_branch IN (?, ?) LIMIT 1",
+                (candidate, f"merged:{candidate}"),
+            ).fetchone()
+            db_hit = row is not None
+        if not git_hit and not db_hit:
+            return candidate
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+
+
+def _resolve_base_branch(repo_root: Path) -> str:
+    if git_run(repo_root, ["rev-parse", "--verify", "main"]).returncode == 0:
+        return "main"
+    head = git_run(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if head.returncode == 0 and head.stdout.strip() and head.stdout.strip() != "HEAD":
+        return head.stdout.strip()
+    return "HEAD"
+
+
+def _git_commit_worktree(wt_path: Path, message: str) -> None:
+    git_run(wt_path, ["add", "-A"], check=True)
+    name_set = git_run(wt_path, ["config", "user.name"]).stdout.strip()
+    email_set = git_run(wt_path, ["config", "user.email"]).stdout.strip()
+    cmd = ["git", "-C", str(wt_path)]
+    if not name_set:
+        cmd.extend(["-c", "user.name=ArousOS Curator"])
+    if not email_set:
+        cmd.extend(["-c", "user.email=curate@arousos.local"])
+    cmd.extend(["commit", "-m", message])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git commit failed in worktree: {proc.stderr.strip() or proc.stdout.strip()}")
+
+
+def _filter_actionable_candidates(
+    repo_root: Path,
+    conn: sqlite3.Connection,
+    raw_candidates: list[sqlite3.Row],
+) -> list[dict[str, Any]]:
+    actionable: list[dict[str, Any]] = []
+    for row in raw_candidates:
+        fp = str(row["fingerprint"])
+        max_sev = str(row["max_severity"])
+        distinct_hits = int(row["distinct_hits"])
+        target_tier = "hard_gate" if (distinct_hits >= 3 or max_sev == "invariant") else "soft_rule"
+
+        existing_rows = conn.execute(
+            "SELECT rule_id, tier_type, target_file FROM rule_registry WHERE fingerprint = ?",
+            (fp,),
+        ).fetchall()
+        already_covered = False
+        for erow in existing_rows:
+            tfile = repo_root / str(erow["target_file"])
+            if not tfile.is_file():
+                continue
+            if erow["tier_type"] == "hard_gate":
+                already_covered = True
+                break
+            if erow["tier_type"] == "soft_rule" and target_tier == "soft_rule":
+                already_covered = True
+                break
+        if already_covered:
+            continue
+
+        sample = conn.execute(
+            """
+            SELECT error_summary, bad_snippet, good_snippet, project_name
+            FROM events
+            WHERE fingerprint = ? AND curation_state = 'open'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (fp,),
+        ).fetchone()
+        actionable.append(
+            {
+                "fingerprint": fp,
+                "max_severity": max_sev,
+                "distinct_hits": distinct_hits,
+                "target_tier": target_tier,
+                "agents_involved": str(row["agents_involved"] or ""),
+                "os_involved": str(row["os_involved"] or ""),
+                "summary": str((sample["error_summary"] if sample else row["sample_summary"]) or ""),
+                "bad_snippet": str((sample["bad_snippet"] if sample else "") or ""),
+                "good_snippet": str((sample["good_snippet"] if sample else "") or ""),
+                "project_name": str((sample["project_name"] if sample else "") or ""),
+            }
+        )
+    return actionable
+
+
+def run_curate(repo_root: Path, dry_run: bool, offline: bool) -> int:
+    lock_fd = _acquire_lock()
+    if lock_fd is None:
+        print("os-curate: lock active; another instance is running, exiting cleanly.")
+        return 0
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = connect_db(repo_root=repo_root, init_schema=True)
+
+        expire_sql = """
+            FROM events
+            WHERE curation_state = 'open'
+              AND created_at < datetime('now', '-90 days')
+              AND severity != 'invariant'
+              AND fingerprint NOT IN (SELECT fingerprint FROM v_promotion_candidates)
+        """
+        expired_count = int(
+            conn.execute(f"SELECT COUNT(*) AS cnt {expire_sql}").fetchone()["cnt"]
+        )
+        if expired_count > 0 and not dry_run:
+            conn.execute(
+                f"UPDATE events SET curation_state = 'expired' WHERE id IN (SELECT id {expire_sql})"
+            )
+            conn.commit()
+            write_live_metrics(repo_root=repo_root)
+
+        doc_rot_items = _detect_doc_rot(repo_root, conn)
+        raw_candidates = conn.execute(
+            """
+            SELECT fingerprint, max_severity, distinct_hits, project_spread,
+                   agents_involved, os_involved, sample_summary, trace_paths, last_seen_at
+            FROM v_promotion_candidates
+            ORDER BY CASE WHEN max_severity = 'invariant' THEN 0 ELSE 1 END,
+                     distinct_hits DESC,
+                     last_seen_at DESC
+            """
+        ).fetchall()
+        candidates = _filter_actionable_candidates(repo_root, conn, raw_candidates)
+
+        if not candidates and not doc_rot_items:
+            print(
+                f"os-curate Stage 1: 0 candidates, 0 doc rot items "
+                f"(expired={expired_count}); exiting without worktree."
+            )
+            return 0
+
+        if dry_run:
+            print(
+                f"os-curate --dry-run Stage 1: expired={expired_count}, "
+                f"candidates={len(candidates)}, doc_rot={len(doc_rot_items)}"
+            )
+            for cand in candidates:
+                print(
+                    f"  [candidate:{cand['target_tier']}] {cand['fingerprint']} "
+                    f"(hits={cand['distinct_hits']}, sev={cand['max_severity']}): "
+                    f"{cand['summary'][:80]}"
+                )
+            for rot in doc_rot_items:
+                print(f"  [doc_rot] {rot['relpath']}: {rot['reason']}")
+            return 0
+
+        if git_run(repo_root, ["rev-parse", "--verify", "HEAD"]).returncode != 0:
+            print(
+                "os-curate: repository has no commits yet; cannot create curation worktree.",
+                file=sys.stderr,
+            )
+            return 1
+
+        base_branch = _resolve_base_branch(repo_root)
+        branch = _unique_curate_branch(repo_root, conn)
+        wt_parent: Path | None = None
+        wt_path: Path | None = None
+        wt_created = False
+        branch_created = False
+        committed = False
+        today_str = date.today().isoformat()
+        staged_fingerprints: list[str] = []
+        registry_upserts: list[dict[str, str]] = []
+        registry_deletes: list[str] = []
+        doc_rot_paths: list[str] = []
+
+        try:
+            wt_parent = Path(
+                tempfile.mkdtemp(prefix=f"os-curate-{datetime.now().strftime('%Y%m%d')}-")
+            )
+            os.chmod(wt_parent, 0o700)
+            wt_path = wt_parent / "wt"
+
+            wt_res = git_run(repo_root, ["worktree", "add", "-b", branch, str(wt_path), base_branch])
+            if wt_res.returncode != 0:
+                if git_run(repo_root, ["show-ref", "--verify", f"refs/heads/{branch}"]).returncode == 0:
+                    branch_created = True
+                print(
+                    f"os-curate: failed to create worktree ({wt_res.stderr.strip()})",
+                    file=sys.stderr,
+                )
+                return 1
+            wt_created = True
+            branch_created = True
+
+            for cand in candidates:
+                fp = cand["fingerprint"]
+                slug_under = _make_slug(fp, cand["summary"])
+                slug_hyphen = slug_under.replace("_", "-")
+
+                if cand["target_tier"] == "hard_gate":
+                    rule_id = f"auto_{slug_under}"
+                    rel_target = f"gates/detectors/{rule_id}.py"
+                    abs_target = wt_path / rel_target
+
+                    py_code = None
+                    if not offline:
+                        py_code = _try_uvx_autofa(
+                            wt_path=wt_path,
+                            rule_id=rule_id,
+                            fingerprint=fp,
+                            summary=cand["summary"],
+                            bad_snippet=cand["bad_snippet"],
+                            good_snippet=cand["good_snippet"],
+                        )
+                    if py_code is None:
+                        py_code = _synthesize_hard_gate_py(
+                            rule_id=rule_id,
+                            fingerprint=fp,
+                            summary=cand["summary"],
+                            bad_snippet=cand["bad_snippet"],
+                            good_snippet=cand["good_snippet"],
+                        )
+                    write_atomic_if_changed(abs_target, py_code)
+                    os.chmod(abs_target, 0o755)
+
+                    soft_rows = conn.execute(
+                        "SELECT rule_id, target_file FROM rule_registry "
+                        "WHERE fingerprint = ? AND tier_type = 'soft_rule'",
+                        (fp,),
+                    ).fetchall()
+                    for srow in soft_rows:
+                        sfile = wt_path / str(srow["target_file"])
+                        if sfile.is_file():
+                            sfile.unlink()
+                        registry_deletes.append(str(srow["rule_id"]))
+                    rules_dir_wt = wt_path / "global" / "rules"
+                    if rules_dir_wt.is_dir():
+                        for md_file in rules_dir_wt.glob("auto-*.md"):
+                            if fp in md_file.read_text(encoding="utf-8", errors="ignore"):
+                                md_file.unlink()
+
+                    registry_upserts.append(
+                        {
+                            "rule_id": rule_id,
+                            "tier_type": "hard_gate",
+                            "target_file": rel_target,
+                            "fingerprint": fp,
+                            "project_path": cand["project_name"],
+                            "valid_from": today_str,
+                            "valid_until": "",
+                            "delete_cond": "manual_review",
+                            "pr_branch": branch,
+                        }
+                    )
+                    staged_fingerprints.append(fp)
+
+                else:
+                    rule_id = f"auto-{slug_hyphen}"
+                    rel_target = f"global/rules/{rule_id}.md"
+                    abs_target = wt_path / rel_target
+
+                    md_text = None
+                    if not offline:
+                        md_text = _try_headless_soft_rule(
+                            wt_path=wt_path,
+                            rule_id=rule_id,
+                            fingerprint=fp,
+                            summary=cand["summary"],
+                            bad_snippet=cand["bad_snippet"],
+                            good_snippet=cand["good_snippet"],
+                            today_str=today_str,
+                        )
+                    if md_text is None:
+                        md_text = _synthesize_soft_rule_md(
+                            rule_id=rule_id,
+                            fingerprint=fp,
+                            summary=cand["summary"],
+                            bad_snippet=cand["bad_snippet"],
+                            good_snippet=cand["good_snippet"],
+                            today_str=today_str,
+                            distinct_hits=cand["distinct_hits"],
+                            agents_involved=cand["agents_involved"],
+                            os_involved=cand["os_involved"],
+                        )
+                    write_atomic_if_changed(abs_target, md_text)
+
+                    _ssotize_anti_patterns(
+                        wt_path / "knowledge" / "anti-patterns.md",
+                        rule_id=rule_id,
+                        fingerprint=fp,
+                        summary=cand["summary"],
+                        bad_snippet=cand["bad_snippet"],
+                        good_snippet=cand["good_snippet"],
+                    )
+                    registry_upserts.append(
+                        {
+                            "rule_id": rule_id,
+                            "tier_type": "soft_rule",
+                            "target_file": rel_target,
+                            "fingerprint": fp,
+                            "project_path": cand["project_name"],
+                            "valid_from": today_str,
+                            "valid_until": "",
+                            "delete_cond": "events_cleared",
+                            "pr_branch": branch,
+                        }
+                    )
+                    staged_fingerprints.append(fp)
+
+            for rot in doc_rot_items:
+                rot_path = wt_path / rot["relpath"]
+                if rot_path.is_file():
+                    rot_path.unlink()
+                    doc_rot_paths.append(rot["relpath"])
+                if rot.get("rule_id"):
+                    registry_deletes.append(rot["rule_id"])
+
+            render_docs_cli = wt_path / "bin" / "os-render-docs"
+            if render_docs_cli.is_file():
+                render_proc = subprocess.run(
+                    [sys.executable, str(render_docs_cli), "--repo-root", str(wt_path), "--stage"],
+                    cwd=str(wt_path),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if render_proc.returncode != 0:
+                    raise RuntimeError(
+                        f"os-render-docs failed in worktree: "
+                        f"{render_proc.stderr.strip() or render_proc.stdout.strip()}"
+                    )
+
+            event_ids: list[int] = []
+            if staged_fingerprints:
+                placeholders = ",".join("?" for _ in staged_fingerprints)
+                id_rows = conn.execute(
+                    f"SELECT id FROM events WHERE curation_state = 'open' AND fingerprint IN ({placeholders})",
+                    staged_fingerprints,
+                ).fetchall()
+                event_ids = [int(r["id"]) for r in id_rows]
+
+            proposal_payload = {
+                "branch": branch,
+                "base_branch": base_branch,
+                "created_at": today_str,
+                "event_ids": event_ids,
+                "fingerprints": staged_fingerprints,
+                "registry_upserts": registry_upserts,
+                "registry_deletes": sorted(set(registry_deletes)),
+                "doc_rot_paths": doc_rot_paths,
+            }
+
+            status_res = git_run(wt_path, ["status", "--porcelain"])
+            if status_res.stdout.strip():
+                trailer_json = json.dumps(proposal_payload, ensure_ascii=False, separators=(",", ":"))
+                commit_msg = (
+                    f"chore(curate): nightly curation {today_str}\n\n"
+                    f"ArousOS-Proposal-JSON: {trailer_json}"
+                )
+                _git_commit_worktree(wt_path, commit_msg)
+                committed = True
+            else:
+                print("os-curate: no file changes produced in worktree.")
+
+            if committed:
+                pdir = _proposals_dir(repo_root)
+                if pdir is not None:
+                    write_atomic_if_changed(
+                        _proposal_path(pdir, branch),
+                        json.dumps(proposal_payload, ensure_ascii=False, indent=2) + "\n",
+                    )
+
+                if event_ids:
+                    placeholders = ",".join("?" for _ in event_ids)
+                    conn.execute(
+                        f"UPDATE events SET curation_state = 'staged' WHERE id IN ({placeholders})",
+                        event_ids,
+                    )
+                    conn.commit()
+                write_live_metrics(repo_root=repo_root)
+                print(
+                    f"os-curate staged branch {branch}: "
+                    f"candidates={len(staged_fingerprints)}, doc_rot={len(doc_rot_items)} "
+                    "(rule_registry untouched until os-review apply)"
+                )
+        finally:
+            if wt_created and wt_path is not None:
+                git_run(repo_root, ["worktree", "remove", "--force", str(wt_path)])
+            if wt_parent is not None:
+                shutil.rmtree(wt_parent, ignore_errors=True)
+            git_run(repo_root, ["worktree", "prune"])
+            if branch_created and not committed:
+                git_run(repo_root, ["branch", "-D", branch])
+
+        return 0
+    finally:
+        if conn is not None:
+            conn.close()
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="os-curate",
+        description="Run 2-Stage Nightly Curation (0-token Stage 1 + isolated worktree Stage 2).",
+    )
+    parser.add_argument("--repo-root", help="Path to the ArousOS repository root.")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run Stage 1 inspection and print planned actions without modifying git or DB.",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Skip external uvx/headless CLI calls and use deterministic local synthesis.",
+    )
+    args = parser.parse_args()
+
+    offline = args.offline or os.environ.get("OS_CURATE_OFFLINE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    repo_root = resolve_repo_root(args.repo_root)
+    return run_curate(repo_root=repo_root, dry_run=args.dry_run, offline=offline)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
