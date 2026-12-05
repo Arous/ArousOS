@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Initialize Tier 2 project workspace with AGENTS.md router, symlinks, invariants, and hook."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+_REPO_HINT = Path(__file__).resolve().parent.parent
+if str(_REPO_HINT) not in sys.path:
+    sys.path.insert(0, str(_REPO_HINT))
+
+from lib.common import (  # noqa: E402
+    resolve_repo_root,
+    validate_router_text,
+    write_atomic_if_changed,
+)
+
+PROJECT_PRE_COMMIT_HOOK = """\
+#!/bin/sh
+set -e
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+REPO_TOP="$(git rev-parse --show-toplevel)"
+if [ -f "$REPO_TOP/AGENTS.md" ] && [ -e "$REPO_TOP/.agent/rules/00-router.md" ]; then
+  if command -v check-router-budget >/dev/null 2>&1; then
+    check-router-budget "$REPO_TOP/AGENTS.md"
+  elif [ -x "$HOME/.local/bin/check-router-budget" ]; then
+    "$HOME/.local/bin/check-router-budget" "$REPO_TOP/AGENTS.md"
+  elif [ -x "${OS_HOME:-$HOME/my-engineering-os}/bin/check-router-budget" ]; then
+    "${OS_HOME:-$HOME/my-engineering-os}/bin/check-router-budget" "$REPO_TOP/AGENTS.md"
+  else
+    echo "check-router-budget not found in PATH or OS_HOME" >&2
+    exit 1
+  fi
+fi
+"""
+
+
+def _ensure_relative_symlink(link_path: Path, rel_target: str, force: bool) -> str:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.is_symlink():
+        try:
+            if os.readlink(link_path) == rel_target:
+                return "unchanged"
+        except OSError:
+            pass
+        if not force:
+            return "kept_existing"
+        link_path.unlink()
+    elif os.path.lexists(link_path):
+        if not force:
+            return "kept_existing"
+        if link_path.is_dir():
+            shutil.rmtree(link_path)
+        else:
+            link_path.unlink()
+
+    os.symlink(rel_target, link_path)
+    return "linked"
+
+
+def _copy_if_absent(src: Path, dst: Path, force: bool) -> str:
+    if not src.is_file():
+        return "missing_template"
+    if dst.exists() and not force:
+        return "kept_existing"
+    content = src.read_text(encoding="utf-8")
+    changed = write_atomic_if_changed(dst, content)
+    return "written" if changed else "unchanged"
+
+
+def _resolve_template(templates_dir: Path, *candidates: str) -> Path:
+    for name in candidates:
+        path = templates_dir / name
+        if path.is_file():
+            return path
+    return templates_dir / candidates[0]
+
+
+def _check_router_budget(repo_root: Path, agents_md: Path) -> tuple[bool, str]:
+    budget_cli = repo_root / "bin" / "check-router-budget"
+    if budget_cli.is_file():
+        proc = subprocess.run(
+            [sys.executable, str(budget_cli), str(agents_md)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        msg = (proc.stdout + proc.stderr).strip()
+        return (proc.returncode == 0, msg)
+
+    res = validate_router_text(agents_md.read_text(encoding="utf-8"))
+    if res["ok"]:
+        return (True, f"[OK] {agents_md}: {res['tokens']}/{res['limit']} tokens")
+    return (False, "; ".join(res["errors"]))
+
+
+def _resolve_project_hooks_dir(target_dir: Path) -> tuple[Path | None, bool]:
+    git_marker = target_dir / ".git"
+    if not os.path.lexists(git_marker):
+        return (None, False)
+
+    try:
+        local_hp = subprocess.run(
+            ["git", "-C", str(target_dir), "config", "--local", "--get", "core.hooksPath"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if local_hp.returncode == 0 and local_hp.stdout.strip():
+            raw_hp = Path(local_hp.stdout.strip()).expanduser()
+            if raw_hp.is_absolute():
+                return (raw_hp, False)
+            return ((target_dir / raw_hp).resolve(), False)
+
+        eff_hp = subprocess.run(
+            ["git", "-C", str(target_dir), "config", "--get", "core.hooksPath"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if eff_hp.returncode == 0 and eff_hp.stdout.strip():
+            return (None, True)
+    except OSError:
+        pass
+
+    git_dir: Path | None = None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(target_dir), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            raw = Path(proc.stdout.strip())
+            git_dir = raw if raw.is_absolute() else (target_dir / raw).resolve()
+    except OSError:
+        git_dir = None
+
+    if git_dir is None and git_marker.is_dir():
+        git_dir = git_marker
+
+    if git_dir is None or not git_dir.is_dir():
+        return (None, False)
+    return (git_dir / "hooks", False)
+
+
+def _install_git_pre_commit(target_dir: Path, force: bool) -> str:
+    hooks_dir, is_global = _resolve_project_hooks_dir(target_dir)
+    if is_global:
+        print(
+            "Warning: skipping pre-commit install into shared global core.hooksPath.",
+            file=sys.stderr,
+        )
+        return "skipped (global core.hooksPath)"
+    if hooks_dir is None:
+        return "skipped (no .git)"
+
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    hook_path = hooks_dir / "pre-commit"
+    chained_user = hooks_dir / "pre-commit.user"
+
+    if os.path.lexists(hook_path):
+        try:
+            existing = hook_path.read_text(encoding="utf-8")
+        except OSError:
+            existing = ""
+        if "check-router-budget" in existing:
+            if not force:
+                return "unchanged"
+        elif existing.strip():
+            if not force:
+                print(
+                    f"Warning: existing pre-commit hook preserved at {hook_path} "
+                    "(pass --force to chain check-router-budget).",
+                    file=sys.stderr,
+                )
+                return "kept_existing"
+            write_atomic_if_changed(chained_user, existing)
+            os.chmod(chained_user, 0o755)
+
+    hook_content = PROJECT_PRE_COMMIT_HOOK
+    if chained_user.is_file():
+        hook_content = (
+            PROJECT_PRE_COMMIT_HOOK.rstrip()
+            + '\nHOOK_DIR="$(dirname "$0")"\n'
+            + 'if [ -x "$HOOK_DIR/pre-commit.user" ]; then\n'
+            + '  "$HOOK_DIR/pre-commit.user" "$@"\n'
+            + "fi\n"
+        )
+
+    changed = write_atomic_if_changed(hook_path, hook_content)
+    os.chmod(hook_path, 0o755)
+    if chained_user.is_file():
+        return "chained" if changed else "unchanged (chained)"
+    return "installed" if changed else "unchanged"
+
+
+def init_project(target_dir: Path, repo_root: Path, force: bool) -> int:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    templates_dir = repo_root / "templates"
+    router_tpl = templates_dir / "AGENTS.router.md"
+
+    if not router_tpl.is_file():
+        print(f"Error: router template missing at {router_tpl}", file=sys.stderr)
+        return 1
+
+    agents_md = target_dir / "AGENTS.md"
+    agents_status = _copy_if_absent(router_tpl, agents_md, force=force)
+
+    ok, budget_msg = _check_router_budget(repo_root, agents_md)
+    if not ok:
+        print(f"Error: router budget check failed for {agents_md}:\n{budget_msg}", file=sys.stderr)
+        return 1
+
+    claude_status = _ensure_relative_symlink(target_dir / "CLAUDE.md", "AGENTS.md", force=force)
+    agy_rule_status = _ensure_relative_symlink(
+        target_dir / ".agent" / "rules" / "00-router.md",
+        "../../AGENTS.md",
+        force=force,
+    )
+
+    invariants_tpl = _resolve_template(templates_dir, "INVARIANTS.template.md", "INVARIANTS.md")
+    invariants_status = _copy_if_absent(invariants_tpl, target_dir / "INVARIANTS.md", force=force)
+
+    envrc_tpl = _resolve_template(templates_dir, "envrc.template", ".envrc")
+    envrc_status = _copy_if_absent(envrc_tpl, target_dir / ".envrc", force=force)
+
+    hook_status = _install_git_pre_commit(target_dir, force=force)
+
+    print(f"Initialized project in {target_dir}:")
+    print(f"  - AGENTS.md: {agents_status} ({budget_msg})")
+    print(f"  - CLAUDE.md -> AGENTS.md: {claude_status}")
+    print(f"  - .agent/rules/00-router.md -> ../../AGENTS.md: {agy_rule_status}")
+    print(f"  - INVARIANTS.md: {invariants_status}")
+    print(f"  - .envrc: {envrc_status}")
+    print(f"  - pre-commit hook: {hook_status}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="os-init-project",
+        description="Initialize a Tier 2 project with AGENTS.md router, symlinks, invariants, and pre-commit guard.",
+    )
+    parser.add_argument(
+        "target_dir",
+        nargs="?",
+        default=".",
+        help="Target project directory (default: current working directory).",
+    )
+    parser.add_argument(
+        "--repo-root",
+        help="Path to the ArousOS repository root.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing AGENTS.md, symlinks, INVARIANTS.md, and .envrc.",
+    )
+    args = parser.parse_args()
+
+    target_dir = Path(args.target_dir).expanduser().resolve()
+    repo_root = resolve_repo_root(args.repo_root)
+    return init_project(target_dir=target_dir, repo_root=repo_root, force=args.force)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

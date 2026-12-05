@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Install, inspect, or uninstall the 04:00 daily os-curate scheduler (launchd / systemd / cron)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import plistlib
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+_REPO_HINT = Path(__file__).resolve().parent.parent
+if str(_REPO_HINT) not in sys.path:
+    sys.path.insert(0, str(_REPO_HINT))
+
+from lib.common import (  # noqa: E402
+    detect_host_os,
+    resolve_repo_root,
+    write_atomic_if_changed,
+)
+
+LAUNCHD_LABEL = "io.personal.engineering-os.curate"
+SYSTEMD_UNIT_BASE = "engineering-os-curate"
+CRON_MARKER = "# engineering-os-curate"
+
+
+def _effective_path(home: Path) -> str:
+    candidates = [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        str(home / ".local" / "bin"),
+        *os.environ.get("PATH", "").split(":"),
+    ]
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for entry in candidates:
+        cleaned = entry.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+    return ":".join(ordered)
+
+
+def _logs_dir(home: Path) -> Path:
+    return home / ".config" / "engineering-os" / "logs"
+
+
+def _build_plist_bytes(repo_root: Path, home: Path) -> bytes:
+    logs_dir = _logs_dir(home)
+    payload = {
+        "Label": LAUNCHD_LABEL,
+        "ProgramArguments": [
+            sys.executable,
+            str(repo_root / "bin" / "os-curate"),
+            "--repo-root",
+            str(repo_root),
+        ],
+        "StartCalendarInterval": {"Hour": 4, "Minute": 0},
+        "EnvironmentVariables": {
+            "PATH": _effective_path(home),
+            "OS_HOME": str(repo_root),
+            "HOME": str(home),
+        },
+        "WorkingDirectory": str(repo_root),
+        "StandardOutPath": str(logs_dir / "curate.stdout.log"),
+        "StandardErrorPath": str(logs_dir / "curate.stderr.log"),
+    }
+    return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False)
+
+
+def _darwin_handle(repo_root: Path, home: Path, dry_run: bool, status: bool, uninstall: bool) -> int:
+    plist_path = home / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+    uid = os.getuid()
+    domain = f"gui/{uid}"
+    service_target = f"{domain}/{LAUNCHD_LABEL}"
+
+    if status:
+        print(f"OS: darwin | LaunchAgent: {plist_path} (exists={plist_path.is_file()})")
+        proc = subprocess.run(
+            ["launchctl", "print", service_target],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            lines = proc.stdout.splitlines()[:20]
+            print("\n".join(lines))
+        else:
+            lst = subprocess.run(
+                ["launchctl", "list", LAUNCHD_LABEL],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if lst.returncode == 0:
+                print(lst.stdout.strip())
+            else:
+                print("LaunchAgent is not currently loaded.")
+        return 0
+
+    if uninstall:
+        if dry_run:
+            print(f"[dry-run] launchctl bootout {domain} {plist_path}")
+            print(f"[dry-run] remove {plist_path}")
+            return 0
+        bootout = subprocess.run(
+            ["launchctl", "bootout", domain, str(plist_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if bootout.returncode != 0:
+            subprocess.run(
+                ["launchctl", "unload", "-w", str(plist_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        if plist_path.exists():
+            plist_path.unlink()
+        print(f"Uninstalled LaunchAgent {plist_path}")
+        return 0
+
+    plist_xml = _build_plist_bytes(repo_root, home).decode("utf-8")
+    if dry_run:
+        print(f"[dry-run] Target plist: {plist_path}")
+        print(plist_xml)
+        print(f"[dry-run] launchctl bootout {domain} {plist_path} (ignore errors)")
+        print(f"[dry-run] launchctl bootstrap {domain} {plist_path}")
+        return 0
+
+    _logs_dir(home).mkdir(parents=True, exist_ok=True)
+    write_atomic_if_changed(plist_path, plist_xml)
+
+    subprocess.run(
+        ["launchctl", "bootout", domain, str(plist_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    boot = subprocess.run(
+        ["launchctl", "bootstrap", domain, str(plist_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if boot.returncode != 0:
+        load_res = subprocess.run(
+            ["launchctl", "load", "-w", str(plist_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if load_res.returncode != 0:
+            print(
+                f"Error loading LaunchAgent: {boot.stderr.strip() or load_res.stderr.strip()}",
+                file=sys.stderr,
+            )
+            return 1
+
+    print(f"Installed & loaded LaunchAgent: {plist_path} (daily at 04:00)")
+    return 0
+
+
+def _systemd_available() -> bool:
+    if not shutil.which("systemctl"):
+        return False
+    proc = subprocess.run(
+        ["systemctl", "--user", "show-environment"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _reject_newlines(value: str, label: str) -> str:
+    if "\n" in value or "\r" in value:
+        raise ValueError(f"Invalid newline character in {label}: {value!r}")
+    return value
+
+
+def _systemd_escape_percent(value: str) -> str:
+    return value.replace("%", "%%")
+
+
+def _systemd_quote_value(value: str) -> str:
+    cleaned = _reject_newlines(value, "systemd value")
+    escaped = cleaned.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
+
+
+def _systemd_quote_exec(value: str) -> str:
+    cleaned = _reject_newlines(value, "systemd exec argument")
+    escaped = (
+        cleaned.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("%", "%%")
+        .replace("$", "$$")
+    )
+    return f'"{escaped}"'
+
+
+def _systemd_contents(repo_root: Path, home: Path) -> tuple[str, str]:
+    logs_dir = _logs_dir(home)
+    eff_path = _effective_path(home)
+    os_curate_bin = str(repo_root / "bin" / "os-curate")
+    exec_start = " ".join(
+        [
+            _systemd_quote_exec(sys.executable),
+            _systemd_quote_exec(os_curate_bin),
+            "--repo-root",
+            _systemd_quote_exec(str(repo_root)),
+        ]
+    )
+    service_txt = (
+        "[Unit]\n"
+        "Description=ArousOS Nightly Engineering OS Curation\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"WorkingDirectory={_systemd_escape_percent(_reject_newlines(str(repo_root), 'WorkingDirectory'))}\n"
+        f"Environment={_systemd_quote_value(f'OS_HOME={repo_root}')}\n"
+        f"Environment={_systemd_quote_value(f'PATH={eff_path}')}\n"
+        f"ExecStart={exec_start}\n"
+        f"StandardOutput=append:{_systemd_escape_percent(_reject_newlines(str(logs_dir / 'curate.stdout.log'), 'StandardOutput'))}\n"
+        f"StandardError=append:{_systemd_escape_percent(_reject_newlines(str(logs_dir / 'curate.stderr.log'), 'StandardError'))}\n"
+    )
+    timer_txt = (
+        "[Unit]\n"
+        "Description=Run ArousOS Nightly Curation at 04:00\n\n"
+        "[Timer]\n"
+        "OnCalendar=*-*-* 04:00:00\n"
+        "Persistent=true\n\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+    return (service_txt, timer_txt)
+
+
+def _cron_line(repo_root: Path, home: Path) -> str:
+    logs_dir = _logs_dir(home)
+    eff_path = _effective_path(home)
+    q_repo = shlex.quote(_reject_newlines(str(repo_root), "repo_root"))
+    q_path = shlex.quote(_reject_newlines(eff_path, "PATH"))
+    q_py = shlex.quote(_reject_newlines(sys.executable, "python"))
+    q_curate = shlex.quote(_reject_newlines(str(repo_root / "bin" / "os-curate"), "os-curate"))
+    q_out = shlex.quote(_reject_newlines(str(logs_dir / "curate.stdout.log"), "stdout"))
+    q_err = shlex.quote(_reject_newlines(str(logs_dir / "curate.stderr.log"), "stderr"))
+    cmd = (
+        f"0 4 * * * OS_HOME={q_repo} PATH={q_path} "
+        f"{q_py} {q_curate} --repo-root {q_repo} "
+        f">> {q_out} 2>> {q_err} {CRON_MARKER}"
+    )
+    return cmd.replace("%", "\\%")
+
+
+def _read_crontab() -> tuple[bool, list[str]]:
+    if not shutil.which("crontab"):
+        return (False, [])
+    proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True, check=False)
+    if proc.returncode == 0:
+        return (True, proc.stdout.splitlines())
+    err = (proc.stderr or proc.stdout or "").lower()
+    if "no crontab" in err:
+        return (True, [])
+    raise RuntimeError(f"crontab -l failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+
+
+def _write_crontab(lines: list[str]) -> bool:
+    if not shutil.which("crontab"):
+        return False
+    if not lines:
+        proc = subprocess.run(["crontab", "-r"], capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            return True
+        err = (proc.stderr or proc.stdout or "").lower()
+        return "no crontab" in err
+    payload = "\n".join(lines) + "\n"
+    proc = subprocess.run(["crontab", "-"], input=payload, capture_output=True, text=True, check=False)
+    return proc.returncode == 0
+
+
+def _cron_handle(repo_root: Path, home: Path, dry_run: bool, status: bool, uninstall: bool) -> int:
+    new_line = _cron_line(repo_root, home)
+    if dry_run and not status and not uninstall:
+        print("[dry-run] Crontab entry:")
+        print(new_line)
+        return 0
+
+    try:
+        has_cron, existing_lines = _read_crontab()
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    matching = [line for line in existing_lines if CRON_MARKER in line]
+    filtered = [line for line in existing_lines if CRON_MARKER not in line]
+
+    if status:
+        print(f"Crontab available={has_cron}, entries={len(matching)}")
+        for line in matching:
+            print(f"  {line}")
+        return 0
+
+    if uninstall:
+        if dry_run:
+            print(f"[dry-run] Remove {CRON_MARKER} entries from crontab")
+            return 0
+        if not has_cron:
+            print("crontab command not found; nothing to uninstall.")
+            return 0
+        if not _write_crontab(filtered):
+            print("Error updating crontab during uninstall.", file=sys.stderr)
+            return 1
+        print("Removed engineering-os-curate entry from crontab.")
+        return 0
+
+    if not has_cron:
+        print("Error: 'crontab' binary not found on system.", file=sys.stderr)
+        return 1
+
+    _logs_dir(home).mkdir(parents=True, exist_ok=True)
+    if not _write_crontab([*filtered, new_line]):
+        print("Error installing crontab entry.", file=sys.stderr)
+        return 1
+    print("Installed idempotent crontab entry (# engineering-os-curate, 04:00 daily).")
+    return 0
+
+
+def _linux_handle(repo_root: Path, home: Path, dry_run: bool, status: bool, uninstall: bool) -> int:
+    unit_dir = home / ".config" / "systemd" / "user"
+    service_path = unit_dir / f"{SYSTEMD_UNIT_BASE}.service"
+    timer_path = unit_dir / f"{SYSTEMD_UNIT_BASE}.timer"
+    has_systemd = _systemd_available()
+
+    if status:
+        print(
+            f"OS: linux | systemd_user={has_systemd} | "
+            f"service={service_path.is_file()} | timer={timer_path.is_file()}"
+        )
+        if has_systemd:
+            proc = subprocess.run(
+                ["systemctl", "--user", "status", f"{SYSTEMD_UNIT_BASE}.timer", "--no-pager"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.stdout.strip():
+                print(proc.stdout.strip())
+        _cron_handle(repo_root, home, dry_run=False, status=True, uninstall=False)
+        return 0
+
+    if uninstall:
+        if dry_run:
+            print(f"[dry-run] Disable & remove {service_path} and {timer_path}; prune crontab")
+            return 0
+        if has_systemd:
+            subprocess.run(
+                ["systemctl", "--user", "disable", "--now", f"{SYSTEMD_UNIT_BASE}.timer"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        for p in (timer_path, service_path):
+            if p.exists():
+                p.unlink()
+        if has_systemd:
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True, check=False)
+        _cron_handle(repo_root, home, dry_run=False, status=False, uninstall=True)
+        print("Uninstalled Linux scheduler.")
+        return 0
+
+    if not has_systemd:
+        if not dry_run:
+            print("systemd user session unavailable; falling back to crontab.")
+        return _cron_handle(repo_root, home, dry_run=dry_run, status=False, uninstall=False)
+
+    service_txt, timer_txt = _systemd_contents(repo_root, home)
+    if dry_run:
+        print(f"[dry-run] {service_path}:\n{service_txt}")
+        print(f"[dry-run] {timer_path}:\n{timer_txt}")
+        print(f"[dry-run] systemctl --user daemon-reload && systemctl --user enable --now {SYSTEMD_UNIT_BASE}.timer")
+        return 0
+
+    _logs_dir(home).mkdir(parents=True, exist_ok=True)
+    write_atomic_if_changed(service_path, service_txt)
+    write_atomic_if_changed(timer_path, timer_txt)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(
+        ["systemctl", "--user", "enable", "--now", f"{SYSTEMD_UNIT_BASE}.timer"],
+        check=True,
+    )
+    print(f"Installed & enabled systemd user timer: {timer_path} (04:00 daily, Persistent=true)")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="install-scheduler",
+        description="Install, check, or uninstall the 04:00 daily os-curate scheduler.",
+    )
+    parser.add_argument("--repo-root", help="Path to the ArousOS repository root.")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print scheduler configuration and commands without applying changes.",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Display current scheduler status.",
+    )
+    parser.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Remove installed scheduler configuration.",
+    )
+    args = parser.parse_args()
+
+    repo_root = resolve_repo_root(args.repo_root)
+    home = Path.home()
+    host_os = detect_host_os()
+
+    if host_os == "darwin":
+        return _darwin_handle(repo_root, home, args.dry_run, args.status, args.uninstall)
+    if host_os == "linux":
+        return _linux_handle(repo_root, home, args.dry_run, args.status, args.uninstall)
+    return _cron_handle(repo_root, home, args.dry_run, args.status, args.uninstall)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

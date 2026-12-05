@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""Human-in-the-loop review gate for nightly curate/* branches."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+_REPO_HINT = Path(__file__).resolve().parent.parent
+if str(_REPO_HINT) not in sys.path:
+    sys.path.insert(0, str(_REPO_HINT))
+
+from lib.common import (  # noqa: E402
+    connect_db,
+    get_db_path,
+    git_run,
+    resolve_repo_root,
+    write_live_metrics,
+)
+
+
+def _list_curate_branches(repo_root: Path) -> list[dict[str, str]]:
+    res = git_run(
+        repo_root,
+        [
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:short)\t%(committerdate:iso8601)\t%(subject)",
+            "refs/heads/curate/",
+        ],
+    )
+    if res.returncode != 0:
+        return []
+    branches: list[dict[str, str]] = []
+    for line in res.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 2)
+        branches.append(
+            {
+                "branch": parts[0],
+                "date": parts[1] if len(parts) > 1 else "",
+                "subject": parts[2] if len(parts) > 2 else "",
+            }
+        )
+    return branches
+
+
+def _branch_exists(repo_root: Path, branch: str) -> bool:
+    return git_run(repo_root, ["show-ref", "--verify", f"refs/heads/{branch}"]).returncode == 0
+
+
+def _validate_curate_branch(repo_root: Path, branch: str) -> str | None:
+    if not branch.startswith("curate/"):
+        return f"Error: branch '{branch}' is not a 'curate/*' curation branch."
+    if not _branch_exists(repo_root, branch):
+        return f"Error: branch '{branch}' not found."
+    return None
+
+
+def _resolve_base_branch(repo_root: Path) -> str:
+    if _branch_exists(repo_root, "main"):
+        return "main"
+    head = git_run(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if head.returncode == 0 and head.stdout.strip():
+        return head.stdout.strip()
+    return "HEAD"
+
+
+def _resolve_git_common_dir(repo_root: Path) -> Path | None:
+    res = git_run(repo_root, ["rev-parse", "--git-common-dir"])
+    if res.returncode == 0 and res.stdout.strip():
+        raw = Path(res.stdout.strip())
+        return raw if raw.is_absolute() else (repo_root / raw).resolve()
+    fallback = repo_root / ".git"
+    return fallback if fallback.is_dir() else None
+
+
+def _proposal_file_for_branch(repo_root: Path, branch: str) -> Path | None:
+    git_dir = _resolve_git_common_dir(repo_root)
+    if git_dir is None:
+        return None
+    digest = hashlib.sha256(branch.encode("utf-8")).hexdigest()[:16]
+    safe_branch = re.sub(r"[^A-Za-z0-9._-]+", "_", branch).strip("_")
+    return git_dir / "os-curate-proposals" / f"{safe_branch}-{digest}.json"
+
+
+def _load_proposal_for_branch(repo_root: Path, branch: str) -> dict[str, Any]:
+    pfile = _proposal_file_for_branch(repo_root, branch)
+    if pfile is not None and pfile.is_file():
+        try:
+            data = json.loads(pfile.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    log_res = git_run(repo_root, ["log", "-n", "1", "--format=%B", branch])
+    if log_res.returncode == 0:
+        for line in log_res.stdout.splitlines():
+            if line.startswith("ArousOS-Proposal-JSON:"):
+                raw_json = line.split(":", 1)[1].strip()
+                try:
+                    data = json.loads(raw_json)
+                    if isinstance(data, dict):
+                        return data
+                except json.JSONDecodeError:
+                    pass
+    return {}
+
+
+def _cmd_status(repo_root: Path, as_json: bool) -> int:
+    branches = _list_curate_branches(repo_root)
+    db_path = get_db_path(repo_root)
+    counts = {"open": 0, "staged": 0, "promoted": 0, "expired": 0}
+    candidates_90d = 0
+    rules: list[dict[str, Any]] = []
+    pending_proposals: list[dict[str, Any]] = []
+
+    for b in branches:
+        prop = _load_proposal_for_branch(repo_root, b["branch"])
+        if prop:
+            pending_proposals.append(
+                {
+                    "branch": b["branch"],
+                    "event_ids": prop.get("event_ids", []),
+                    "registry_upserts": prop.get("registry_upserts", []),
+                    "registry_deletes": prop.get("registry_deletes", []),
+                    "doc_rot_paths": prop.get("doc_rot_paths", []),
+                }
+            )
+
+    if db_path.is_file():
+        conn = connect_db(db_path=db_path, repo_root=repo_root, init_schema=False)
+        try:
+            for row in conn.execute(
+                "SELECT curation_state, COUNT(*) AS cnt FROM events GROUP BY curation_state"
+            ).fetchall():
+                state = str(row["curation_state"])
+                if state in counts:
+                    counts[state] = int(row["cnt"])
+            cand_row = conn.execute("SELECT COUNT(*) AS cnt FROM v_promotion_candidates").fetchone()
+            if cand_row is not None:
+                candidates_90d = int(cand_row["cnt"])
+            for r in conn.execute(
+                """
+                SELECT rule_id, tier_type, target_file, fingerprint,
+                       valid_from, valid_until, delete_cond, pr_branch
+                FROM rule_registry
+                ORDER BY valid_from DESC, rule_id ASC
+                """
+            ).fetchall():
+                rules.append(dict(r))
+        except sqlite3.Error as exc:
+            print(f"Warning: failed reading DB ({exc})", file=sys.stderr)
+        finally:
+            conn.close()
+
+    payload = {
+        "repo_root": str(repo_root),
+        "db_path": str(db_path),
+        "curate_branches": branches,
+        "pending_proposals": pending_proposals,
+        "event_counts": counts,
+        "candidates_90d": candidates_90d,
+        "rule_registry": rules,
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"ArousOS Review Status ({repo_root})")
+    print(
+        f"DB ({db_path}): open={counts['open']}, staged={counts['staged']}, "
+        f"promoted={counts['promoted']}, expired={counts['expired']}, "
+        f"candidates_90d={candidates_90d}"
+    )
+    print(f"\nPending curate/* branches ({len(branches)}):")
+    if not branches:
+        print("  (none)")
+    else:
+        for b in branches:
+            print(f"  - {b['branch']}  [{b['date']}]  {b['subject']}")
+
+    if pending_proposals:
+        print(f"\nPending Registry Proposals ({len(pending_proposals)}):")
+        for prop in pending_proposals:
+            up_cnt = len(prop.get("registry_upserts", []))
+            del_cnt = len(prop.get("registry_deletes", []))
+            print(f"  - {prop['branch']}: +{up_cnt} rules, -{del_cnt} deletes, events={len(prop.get('event_ids', []))}")
+
+    print(f"\nActive Rule Registry ({len(rules)}):")
+    if not rules:
+        print("  (none)")
+    else:
+        for r in rules:
+            branch_info = f" pr={r['pr_branch']}" if r["pr_branch"] else ""
+            print(f"  - {r['rule_id']} ({r['tier_type']}): {r['target_file']}{branch_info}")
+
+    return 0
+
+
+def _cmd_diff(repo_root: Path, branch: str | None) -> int:
+    target = branch
+    if not target:
+        branches = _list_curate_branches(repo_root)
+        if not branches:
+            print("No curate/* branches found.")
+            return 0
+        target = branches[0]["branch"]
+
+    if not _branch_exists(repo_root, target):
+        print(f"Error: branch '{target}' not found.", file=sys.stderr)
+        return 1
+
+    base = _resolve_base_branch(repo_root)
+    stat_res = git_run(repo_root, ["diff", "--stat", f"{base}...{target}"])
+    diff_res = git_run(repo_root, ["diff", f"{base}...{target}"])
+    if diff_res.returncode != 0:
+        print(diff_res.stderr.strip() or f"Failed to diff {base}...{target}", file=sys.stderr)
+        return 1
+
+    print(f"=== Diff {base}...{target} ===")
+    if stat_res.stdout.strip():
+        print(stat_res.stdout.rstrip())
+        print()
+    if diff_res.stdout.strip():
+        print(diff_res.stdout.rstrip())
+    else:
+        print("(no diff)")
+    return 0
+
+
+def _update_staged_events_explicit(
+    conn: sqlite3.Connection,
+    proposal: dict[str, Any],
+    branch: str,
+    new_state: str,
+) -> int:
+    event_ids = [int(eid) for eid in proposal.get("event_ids", []) if isinstance(eid, int) or str(eid).isdigit()]
+    if event_ids:
+        placeholders = ",".join("?" for _ in event_ids)
+        cur = conn.execute(
+            f"UPDATE events SET curation_state = ? "
+            f"WHERE curation_state = 'staged' AND id IN ({placeholders})",
+            [new_state, *event_ids],
+        )
+        return cur.rowcount
+
+    fingerprints = [str(fp) for fp in proposal.get("fingerprints", []) if str(fp).strip()]
+    if not fingerprints:
+        fp_rows = conn.execute(
+            "SELECT DISTINCT fingerprint FROM rule_registry WHERE pr_branch = ? AND fingerprint != ''",
+            (branch,),
+        ).fetchall()
+        fingerprints = [str(r["fingerprint"]) for r in fp_rows]
+
+    if not fingerprints:
+        return 0
+
+    placeholders = ",".join("?" for _ in fingerprints)
+    cur = conn.execute(
+        f"UPDATE events SET curation_state = ? "
+        f"WHERE curation_state = 'staged' AND fingerprint IN ({placeholders})",
+        [new_state, *fingerprints],
+    )
+    return cur.rowcount
+
+
+def _apply_registry_changes(conn: sqlite3.Connection, proposal: dict[str, Any], branch: str) -> None:
+    for del_id in proposal.get("registry_deletes", []):
+        if str(del_id).strip():
+            conn.execute("DELETE FROM rule_registry WHERE rule_id = ?", (str(del_id).strip(),))
+
+    for row in proposal.get("registry_upserts", []):
+        if not isinstance(row, dict) or not row.get("rule_id"):
+            continue
+        conn.execute(
+            """
+            INSERT INTO rule_registry (
+                rule_id, tier_type, target_file, fingerprint, project_path,
+                valid_from, valid_until, delete_cond, pr_branch
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(rule_id) DO UPDATE SET
+                tier_type = excluded.tier_type,
+                target_file = excluded.target_file,
+                fingerprint = excluded.fingerprint,
+                project_path = excluded.project_path,
+                valid_from = excluded.valid_from,
+                valid_until = excluded.valid_until,
+                delete_cond = excluded.delete_cond,
+                pr_branch = excluded.pr_branch
+            """,
+            (
+                str(row["rule_id"]),
+                str(row.get("tier_type", "soft_rule")),
+                str(row.get("target_file", "")),
+                str(row.get("fingerprint", "")),
+                str(row.get("project_path", "")),
+                str(row.get("valid_from", "")),
+                str(row.get("valid_until", "")),
+                str(row.get("delete_cond", "")),
+                f"merged:{branch}",
+            ),
+        )
+
+
+def _cmd_apply(repo_root: Path, branch: str, keep_branch: bool) -> int:
+    err = _validate_curate_branch(repo_root, branch)
+    if err:
+        print(err, file=sys.stderr)
+        return 1
+
+    cur_branch = git_run(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if cur_branch.returncode != 0 or cur_branch.stdout.strip() != "main":
+        print(
+            f"Error: 'main' must be checked out before apply "
+            f"(current: '{cur_branch.stdout.strip()}').",
+            file=sys.stderr,
+        )
+        return 1
+
+    status_res = git_run(repo_root, ["status", "--porcelain"])
+    if status_res.stdout.strip():
+        print(
+            "Error: working tree on 'main' is not clean; commit or stash changes first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    orig_head_res = git_run(repo_root, ["rev-parse", "HEAD"], check=False)
+    if orig_head_res.returncode != 0:
+        print("Error: unable to resolve HEAD on main.", file=sys.stderr)
+        return 1
+    orig_head = orig_head_res.stdout.strip()
+
+    # Pre-check DB availability before mutating main via merge.
+    pre_conn: sqlite3.Connection | None = None
+    try:
+        pre_conn = connect_db(repo_root=repo_root, init_schema=True)
+    except BaseException as exc:
+        print(f"Error: unable to open events DB before apply: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if pre_conn is not None:
+            pre_conn.close()
+
+    proposal = _load_proposal_for_branch(repo_root, branch)
+
+    name_set = git_run(repo_root, ["config", "user.name"]).stdout.strip()
+    email_set = git_run(repo_root, ["config", "user.email"]).stdout.strip()
+    merge_cmd = ["git", "-C", str(repo_root)]
+    if not name_set:
+        merge_cmd.extend(["-c", "user.name=ArousOS Reviewer"])
+    if not email_set:
+        merge_cmd.extend(["-c", "user.email=review@arousos.local"])
+    merge_cmd.extend(["merge", "--no-ff", "--no-edit", branch])
+
+    merge_proc = subprocess.run(merge_cmd, capture_output=True, text=True, check=False)
+    if merge_proc.returncode != 0:
+        git_run(repo_root, ["merge", "--abort"])
+        print(
+            f"Error: merge failed for '{branch}': "
+            f"{merge_proc.stderr.strip() or merge_proc.stdout.strip()}",
+            file=sys.stderr,
+        )
+        return 1
+
+    render_cli = repo_root / "bin" / "os-render-docs"
+    if render_cli.is_file():
+        check_proc = subprocess.run(
+            [sys.executable, str(render_cli), "--repo-root", str(repo_root), "--check"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if check_proc.returncode != 0:
+            git_run(repo_root, ["reset", "--hard", orig_head])
+            print(
+                "Error: os-render-docs --check failed on merged tree; rolled back merge:\n"
+                f"{(check_proc.stdout + check_proc.stderr).strip()}",
+                file=sys.stderr,
+            )
+            return check_proc.returncode
+    else:
+        print(
+            f"Warning: {render_cli} not found; skipping --check validation.",
+            file=sys.stderr,
+        )
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = connect_db(repo_root=repo_root, init_schema=True)
+        conn.execute("BEGIN")
+        _apply_registry_changes(conn, proposal, branch)
+        promoted_cnt = _update_staged_events_explicit(conn, proposal, branch, new_state="promoted")
+        conn.commit()
+    except BaseException as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+        git_run(repo_root, ["reset", "--hard", orig_head])
+        print(f"Error: failed updating events DB; rolled back merge: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if render_cli.is_file():
+        live_proc = subprocess.run(
+            [sys.executable, str(render_cli), "--repo-root", str(repo_root), "--live-only"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if live_proc.returncode != 0:
+            print(
+                f"Warning: os-render-docs --live-only failed: {live_proc.stderr.strip()}",
+                file=sys.stderr,
+            )
+            return live_proc.returncode
+    else:
+        write_live_metrics(repo_root=repo_root)
+
+    if not keep_branch:
+        del_res = git_run(repo_root, ["branch", "-d", branch])
+        if del_res.returncode != 0:
+            print(
+                f"Warning: failed to delete merged branch '{branch}': {del_res.stderr.strip()}",
+                file=sys.stderr,
+            )
+
+    pfile = _proposal_file_for_branch(repo_root, branch)
+    if pfile is not None and pfile.is_file():
+        pfile.unlink(missing_ok=True)
+
+    print(f"Applied '{branch}' to main (promoted_events={promoted_cnt}, keep_branch={keep_branch}).")
+    return 0
+
+
+def _cmd_reject(repo_root: Path, branch: str, expire: bool) -> int:
+    err = _validate_curate_branch(repo_root, branch)
+    if err:
+        print(err, file=sys.stderr)
+        return 1
+
+    cur_branch = git_run(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if cur_branch.returncode == 0 and cur_branch.stdout.strip() == branch:
+        print(
+            f"Error: cannot reject currently checked-out branch '{branch}'; checkout 'main' first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    proposal = _load_proposal_for_branch(repo_root, branch)
+
+    del_res = git_run(repo_root, ["branch", "-D", branch])
+    if del_res.returncode != 0:
+        print(f"Error deleting branch '{branch}': {del_res.stderr.strip()}", file=sys.stderr)
+        return 1
+
+    new_state = "expired" if expire else "open"
+    conn = connect_db(repo_root=repo_root, init_schema=True)
+    try:
+        conn.execute("BEGIN")
+        reverted_cnt = _update_staged_events_explicit(conn, proposal, branch, new_state=new_state)
+        conn.execute("DELETE FROM rule_registry WHERE pr_branch = ?", (branch,))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    pfile = _proposal_file_for_branch(repo_root, branch)
+    if pfile is not None and pfile.is_file():
+        pfile.unlink(missing_ok=True)
+
+    write_live_metrics(repo_root=repo_root)
+    print(f"Rejected '{branch}' (reverted_events={reverted_cnt} -> {new_state}).")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="os-review",
+        description="Inspect, diff, apply, or reject nightly curation branches.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="List curate/* branches, DB counts, and rule registry.")
+    p_status.add_argument("--repo-root", help="Path to the ArousOS repository root.")
+    p_status.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_diff = sub.add_parser("diff", help="Show git diff main...<branch>.")
+    p_diff.add_argument("branch", nargs="?", help="Branch to inspect (default: newest curate/*).")
+    p_diff.add_argument("--repo-root", help="Path to the ArousOS repository root.")
+
+    p_apply = sub.add_parser("apply", help="Merge curate/* branch into clean main and promote events.")
+    p_apply.add_argument("branch", help="Curation branch to merge into main.")
+    p_apply.add_argument(
+        "--keep-branch",
+        action="store_true",
+        help="Keep the curate/* branch after merging.",
+    )
+    p_apply.add_argument("--repo-root", help="Path to the ArousOS repository root.")
+
+    p_reject = sub.add_parser("reject", help="Delete curate/* branch and revert staged events.")
+    p_reject.add_argument("branch", help="Curation branch to reject and delete.")
+    p_reject.add_argument(
+        "--expire",
+        action="store_true",
+        help="Mark staged events as 'expired' instead of reverting to 'open'.",
+    )
+    p_reject.add_argument("--repo-root", help="Path to the ArousOS repository root.")
+
+    args = parser.parse_args()
+    repo_root = resolve_repo_root(getattr(args, "repo_root", None))
+
+    if args.command == "status":
+        return _cmd_status(repo_root, args.as_json)
+    if args.command == "diff":
+        return _cmd_diff(repo_root, args.branch)
+    if args.command == "apply":
+        return _cmd_apply(repo_root, args.branch, args.keep_branch)
+    if args.command == "reject":
+        return _cmd_reject(repo_root, args.branch, args.expire)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

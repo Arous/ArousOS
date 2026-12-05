@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Deterministically render ArousOS SVGs, HTML dashboard, README.md, and live metrics."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+_SCRIPT_REPO = Path(__file__).resolve().parent.parent
+if str(_SCRIPT_REPO) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_REPO))
+
+from lib.arch_spec import (  # noqa: E402
+    render_dashboard_html,
+    render_readme,
+    render_svgs,
+    scan_repository,
+)
+from lib.common import (  # noqa: E402
+    git_run,
+    resolve_repo_root,
+    write_atomic_if_changed,
+    write_live_metrics,
+)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="os-render-docs",
+        description="Deterministically synchronize ArousOS SVGs, interactive HTML dashboard, README.md, and live metrics.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="Explicit repository root (default: auto-resolved).",
+    )
+    parser.add_argument(
+        "--stage",
+        action="store_true",
+        help="Stage generated docs (docs/assets/*.svg, docs/dashboard/index.html, README.md) via git add.",
+    )
+    parser.add_argument(
+        "--staged-only",
+        action="store_true",
+        help="Restrict source scanning to git-tracked/staged files (git ls-files --cached) when index is non-empty.",
+    )
+    parser.add_argument(
+        "--live-only",
+        action="store_true",
+        help="Only refresh state/live_metrics.js without touching Git-tracked docs.",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify generated docs on disk match deterministic output (exit 1 on drift).",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress standard output summary.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    repo_root = resolve_repo_root(args.repo_root)
+
+    if args.live_only:
+        metrics_path = write_live_metrics(repo_root)
+        if not args.quiet:
+            try:
+                rel = metrics_path.relative_to(repo_root).as_posix()
+            except ValueError:
+                rel = str(metrics_path)
+            print(f"os-render-docs --live-only: updated {rel}")
+        return 0
+
+    staged_only = True if (args.staged_only or bool(os.environ.get("GIT_INDEX_FILE"))) else None
+    try:
+        inv = scan_repository(repo_root, staged_only=staged_only)
+    except RuntimeError as exc:
+        print(f"os-render-docs: {exc}", file=sys.stderr)
+        return 1
+    svgs = render_svgs(inv)
+    dashboard_html = render_dashboard_html(inv)
+    readme_md = render_readme(inv)
+
+    targets: list[tuple[str, Path, str]] = []
+    for name in sorted(svgs):
+        rel = f"docs/assets/{name}"
+        targets.append((rel, repo_root / rel, svgs[name]))
+    targets.append(("docs/dashboard/index.html", repo_root / "docs" / "dashboard" / "index.html", dashboard_html))
+    targets.append(("README.md", repo_root / "README.md", readme_md))
+
+    if args.check:
+        drifted: list[str] = []
+        for rel, path, expected in targets:
+            expected_bytes = expected.encode("utf-8")
+            if not path.is_file() or path.read_bytes() != expected_bytes:
+                drifted.append(rel)
+        if drifted:
+            if not args.quiet:
+                print(
+                    f"os-render-docs --check: DRIFT detected ({len(drifted)} file(s)): "
+                    + ", ".join(drifted),
+                    file=sys.stderr,
+                )
+            return 1
+        if not args.quiet:
+            print(
+                f"os-render-docs --check: OK spec=#{inv['spec_hash7']} files={len(targets)} drifted=0"
+            )
+        return 0
+
+    changed = 0
+    for _rel, path, content in targets:
+        if write_atomic_if_changed(path, content):
+            changed += 1
+
+    if args.stage:
+        stage_rels = [rel for rel, _path, _content in targets]
+        res = git_run(repo_root, ["add", "--", *stage_rels], check=False)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip()
+            print(f"os-render-docs: git add failed: {err}", file=sys.stderr)
+            return res.returncode or 1
+
+    if not args.quiet:
+        c = inv["counts"]
+        print(
+            f"os-render-docs: spec=#{inv['spec_hash7']} "
+            f"rules={c['rules']} skills={c['skills']} gates={c['gates']} "
+            f"router={c['router_tokens']}/{c['router_limit']} "
+            f"changed={changed} staged={'yes' if args.stage else 'no'}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

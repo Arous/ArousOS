@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""Synchronize ArousOS CLI tools, rules, skills, hooks, and shell env across 4 agents."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+_REPO_HINT = Path(__file__).resolve().parent.parent
+if str(_REPO_HINT) not in sys.path:
+    sys.path.insert(0, str(_REPO_HINT))
+
+from lib.common import resolve_repo_root, write_atomic_if_changed  # noqa: E402
+
+MARKER_START = "<!-- engineering-os:start -->"
+MARKER_END = "<!-- engineering-os:end -->"
+POINTER_FILENAME = "engineering-os-global-base.md"
+CLAUDE_HOOK_CMD = "os-capture --hook --agent claude"
+
+DEFAULT_ENV_TEMPLATE = """\
+# AI-Native Personal Engineering OS v2.5 environment
+export OS_HOME="$HOME/my-engineering-os"
+export OS_HEADLESS_CHAIN="claude,codex,omp,pi,agy"
+# Optional override for Docker bind mounts:
+# export OS_SQLITE_JOURNAL="TRUNCATE"
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) export PATH="$HOME/.local/bin:$PATH" ;;
+esac
+"""
+
+PRE_COMMIT_HOOK = """\
+#!/bin/sh
+set -e
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+if [ -f "$REPO_ROOT/templates/AGENTS.router.md" ] && [ -x "$REPO_ROOT/bin/check-router-budget" ] && [ -x "$REPO_ROOT/bin/os-render-docs" ]; then
+  export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+  "$REPO_ROOT/bin/check-router-budget" "$REPO_ROOT/templates/AGENTS.router.md"
+  "$REPO_ROOT/bin/os-render-docs" --repo-root "$REPO_ROOT" --stage
+fi
+"""
+
+
+def _unique_backup_path(target: Path, ts: str) -> Path:
+    candidate = target.with_name(f"{target.name}.{ts}.bak")
+    idx = 1
+    while os.path.lexists(candidate):
+        candidate = target.with_name(f"{target.name}.{ts}.{idx}.bak")
+        idx += 1
+    return candidate
+
+
+def _symlink_matches(dst: Path, src: Path) -> bool:
+    if not dst.is_symlink():
+        return False
+    try:
+        return dst.exists() and dst.resolve() == src.resolve()
+    except OSError:
+        return False
+
+
+def _ensure_symlink(src: Path, dst: Path, ts: str) -> str:
+    """Create or update symlink dst -> src, backing up any conflicting target."""
+    if _symlink_matches(dst, src):
+        return "unchanged"
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    had_conflict = os.path.lexists(dst)
+    if had_conflict:
+        backup = _unique_backup_path(dst, ts)
+        dst.rename(backup)
+
+    os.symlink(src, dst)
+    return "replaced" if had_conflict else "linked"
+
+
+def _sync_bin_links(repo_root: Path, home: Path, ts: str) -> tuple[int, int]:
+    bin_dir = repo_root / "bin"
+    local_bin = home / ".local" / "bin"
+    local_bin.mkdir(parents=True, exist_ok=True)
+
+    linked = 0
+    unchanged = 0
+    if not bin_dir.is_dir():
+        return (linked, unchanged)
+
+    for entry in sorted(bin_dir.iterdir()):
+        if entry.is_file() and os.access(entry, os.X_OK):
+            status = _ensure_symlink(entry, local_bin / entry.name, ts)
+            if status == "unchanged":
+                unchanged += 1
+            else:
+                linked += 1
+    return (linked, unchanged)
+
+
+def _sync_skills(skills_src: Path, agent_dir: Path, mode: str, ts: str) -> str:
+    skills_dst = agent_dir / "skills"
+    if mode == "replace":
+        return _ensure_symlink(skills_src, skills_dst, ts)
+
+    if not os.path.lexists(skills_dst):
+        return _ensure_symlink(skills_src, skills_dst, ts)
+
+    if _symlink_matches(skills_dst, skills_src):
+        return "unchanged"
+
+    if skills_dst.is_dir():
+        resolved_dir = skills_dst.resolve()
+        if not skills_src.is_dir():
+            return "unchanged"
+        changed = False
+        for skill_dir in sorted(skills_src.iterdir()):
+            if skill_dir.is_dir():
+                res = _ensure_symlink(skill_dir, resolved_dir / skill_dir.name, ts)
+                if res != "unchanged":
+                    changed = True
+        return "merged" if changed else "unchanged"
+
+    return _ensure_symlink(skills_src, skills_dst, ts)
+
+
+def _build_pointer_block() -> str:
+    return (
+        f"{MARKER_START}\n"
+        "## Engineering OS Global Base\n"
+        f"Follow shared global rules in `./{POINTER_FILENAME}` "
+        "(synced from `~/my-engineering-os/global/rules/global-base.md`).\n"
+        f"{MARKER_END}"
+    )
+
+
+def _append_block(existing: str, block: str) -> str:
+    if not existing.strip():
+        return block if block.endswith("\n") else block + "\n"
+    if existing.endswith("\n\n"):
+        sep = ""
+    elif existing.endswith("\n"):
+        sep = "\n"
+    else:
+        sep = "\n\n"
+    res = f"{existing}{sep}{block}"
+    return res if res.endswith("\n") else res + "\n"
+
+
+def _inject_pointer_block(existing: str) -> str:
+    block = _build_pointer_block()
+    start_idx = existing.find(MARKER_START)
+    end_idx = existing.find(MARKER_END)
+    if start_idx != -1 and end_idx != -1 and start_idx < end_idx:
+        after_end = end_idx + len(MARKER_END)
+        updated = f"{existing[:start_idx]}{block}{existing[after_end:]}"
+        return updated if updated.endswith("\n") else updated + "\n"
+
+    return _append_block(existing, block)
+
+
+def _sync_rules_file(
+    repo_root: Path,
+    rules_src: Path,
+    agent_dir: Path,
+    filename: str,
+    mode: str,
+    ts: str,
+) -> str:
+    target = agent_dir / filename
+    if mode == "replace":
+        return _ensure_symlink(rules_src, target, ts)
+
+    if not os.path.lexists(target):
+        return _ensure_symlink(rules_src, target, ts)
+
+    if target.is_symlink():
+        try:
+            resolved = target.resolve(strict=False)
+            repo_resolved = repo_root.resolve()
+            if resolved == rules_src.resolve() or str(resolved).startswith(str(repo_resolved) + os.sep):
+                return _ensure_symlink(rules_src, target, ts)
+        except OSError:
+            pass
+
+    # Existing regular file (or external symlink): preserve user rules, add pointer + local symlink.
+    _ensure_symlink(rules_src, agent_dir / POINTER_FILENAME, ts)
+
+    if target.is_symlink():
+        if not target.exists():
+            return _ensure_symlink(rules_src, target, ts)
+        source_text = target.read_text(encoding="utf-8")
+        backup = _unique_backup_path(target, ts)
+        target.rename(backup)
+        updated_text = _inject_pointer_block(source_text)
+        write_atomic_if_changed(target, updated_text)
+        return "materialized_and_merged"
+
+    if not target.is_file():
+        return _ensure_symlink(rules_src, target, ts)
+
+    current_text = target.read_text(encoding="utf-8")
+    updated_text = _inject_pointer_block(current_text)
+    if updated_text == current_text:
+        return "unchanged"
+
+    backup = _unique_backup_path(target, ts)
+    shutil.copy2(target, backup)
+    write_atomic_if_changed(target, updated_text)
+    return "merged"
+
+
+def _merge_claude_settings(claude_dir: Path, ts: str, quiet: bool) -> str:
+    settings_path = claude_dir / "settings.json"
+    existed = settings_path.exists()
+    data: dict[str, Any] = {}
+
+    if existed:
+        try:
+            parsed = json.loads(settings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            if not quiet:
+                print(
+                    f"[warn] Skipping {settings_path}: failed to parse JSON ({exc})",
+                    file=sys.stderr,
+                )
+            return "skipped_invalid"
+        if not isinstance(parsed, dict):
+            if not quiet:
+                print(
+                    f"[warn] Skipping {settings_path}: root JSON is not an object",
+                    file=sys.stderr,
+                )
+            return "skipped_invalid"
+        data = parsed
+
+    hooks = data.get("hooks")
+    if hooks is None:
+        hooks = {}
+        data["hooks"] = hooks
+    elif not isinstance(hooks, dict):
+        if not quiet:
+            print(
+                f"[warn] Skipping {settings_path}: 'hooks' is not an object",
+                file=sys.stderr,
+            )
+        return "skipped_invalid"
+
+    post_tool_use = hooks.get("PostToolUse")
+    if post_tool_use is None:
+        post_tool_use = []
+        hooks["PostToolUse"] = post_tool_use
+    elif not isinstance(post_tool_use, list):
+        if not quiet:
+            print(
+                f"[warn] Skipping {settings_path}: 'hooks.PostToolUse' is not a list",
+                file=sys.stderr,
+            )
+        return "skipped_invalid"
+
+    for entry in post_tool_use:
+        if not isinstance(entry, dict):
+            continue
+        matcher = entry.get("matcher", "")
+        if matcher not in ("Bash", "*"):
+            continue
+        entry_hooks = entry.get("hooks", [])
+        if isinstance(entry_hooks, list):
+            for hook_item in entry_hooks:
+                if (
+                    isinstance(hook_item, dict)
+                    and "os-capture" in str(hook_item.get("command", ""))
+                    and "--hook" in str(hook_item.get("command", ""))
+                ):
+                    return "unchanged"
+
+    post_tool_use.append(
+        {
+            "matcher": "Bash",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": CLAUDE_HOOK_CMD,
+                }
+            ],
+        }
+    )
+
+    rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if existed:
+        backup = _unique_backup_path(settings_path, ts)
+        shutil.copy2(settings_path, backup)
+    write_atomic_if_changed(settings_path, rendered)
+    return "merged" if existed else "created"
+
+
+def _sync_env_and_rc(repo_root: Path, home: Path, skip_shell_rc: bool) -> list[str]:
+    notes: list[str] = []
+    env_dir = home / ".config" / "engineering-os"
+    env_path = env_dir / "env.sh"
+    template_path = repo_root / "templates" / "env.sh.template"
+
+    if template_path.is_file():
+        env_text = template_path.read_text(encoding="utf-8")
+    else:
+        env_text = DEFAULT_ENV_TEMPLATE
+
+    env_text = env_text.replace("~/my-engineering-os", "$HOME/my-engineering-os")
+    if not env_text.endswith("\n"):
+        env_text += "\n"
+
+    if write_atomic_if_changed(env_path, env_text):
+        notes.append(f"env.sh: updated {env_path}")
+    else:
+        notes.append(f"env.sh: unchanged {env_path}")
+
+    if skip_shell_rc:
+        return notes
+
+    rc_block = (
+        "# >>> engineering-os >>>\n"
+        '[ -f "$HOME/.config/engineering-os/env.sh" ] && '
+        'source "$HOME/.config/engineering-os/env.sh"\n'
+        "# <<< engineering-os <<<\n"
+    )
+    for rc_name in (".zshrc", ".bashrc"):
+        rc_path = home / rc_name
+        existing = rc_path.read_text(encoding="utf-8") if rc_path.exists() else ""
+        if ".config/engineering-os/env.sh" in existing:
+            notes.append(f"{rc_name}: unchanged")
+            continue
+        updated = _append_block(existing, rc_block)
+        write_atomic_if_changed(rc_path, updated)
+        notes.append(f"{rc_name}: registered")
+
+    return notes
+
+
+def _resolve_hooks_dir(repo_root: Path) -> tuple[Path | None, str | None, bool]:
+    import subprocess
+
+    try:
+        local_hp = subprocess.run(
+            ["git", "-C", str(repo_root), "config", "--local", "--get", "core.hooksPath"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if local_hp.returncode == 0 and local_hp.stdout.strip():
+            raw_hp = Path(local_hp.stdout.strip()).expanduser()
+            if raw_hp.is_absolute():
+                return (raw_hp, str(raw_hp), False)
+            top_proc = subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            base = (
+                Path(top_proc.stdout.strip())
+                if top_proc.returncode == 0 and top_proc.stdout.strip()
+                else repo_root
+            )
+            resolved_hp = (base / raw_hp).resolve()
+            return (resolved_hp, str(resolved_hp), False)
+
+        eff_hp = subprocess.run(
+            ["git", "-C", str(repo_root), "config", "--get", "core.hooksPath"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if eff_hp.returncode == 0 and eff_hp.stdout.strip():
+            return (None, eff_hp.stdout.strip(), True)
+    except OSError:
+        pass
+
+    git_dir: Path | None = None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            candidate = Path(proc.stdout.strip())
+            git_dir = candidate if candidate.is_absolute() else (repo_root / candidate).resolve()
+    except OSError:
+        git_dir = None
+
+    if git_dir is None:
+        fallback = repo_root / ".git"
+        if fallback.is_dir():
+            git_dir = fallback
+
+    if git_dir is None or not git_dir.is_dir():
+        return (None, None, False)
+    return (git_dir / "hooks", None, False)
+
+
+def _install_repo_pre_commit(repo_root: Path, ts: str, quiet: bool) -> str:
+    hooks_dir, custom_hooks_path, is_global = _resolve_hooks_dir(repo_root)
+    if is_global:
+        if not quiet:
+            print(
+                f"[warn] Skipping pre-commit install into shared global core.hooksPath ({custom_hooks_path})",
+                file=sys.stderr,
+            )
+        return "skipped (global core.hooksPath)"
+    if hooks_dir is None:
+        return "skipped (not a git repo)"
+
+    if custom_hooks_path and not quiet:
+        print(f"[info] local core.hooksPath active; installing pre-commit in {hooks_dir}")
+
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    hook_path = hooks_dir / "pre-commit"
+    chained_user_hook = hooks_dir / "pre-commit.user"
+
+    if os.path.lexists(hook_path):
+        try:
+            existing = hook_path.read_text(encoding="utf-8")
+        except OSError:
+            existing = ""
+        if "os-render-docs" not in existing and existing.strip():
+            shutil.copy2(hook_path, _unique_backup_path(hook_path, ts))
+            write_atomic_if_changed(chained_user_hook, existing)
+            os.chmod(chained_user_hook, 0o755)
+
+    hook_content = PRE_COMMIT_HOOK
+    if chained_user_hook.is_file():
+        hook_content = (
+            PRE_COMMIT_HOOK.rstrip()
+            + '\nHOOK_DIR="$(dirname "$0")"\n'
+            + 'if [ -x "$HOOK_DIR/pre-commit.user" ]; then\n'
+            + '  "$HOOK_DIR/pre-commit.user" "$@"\n'
+            + "fi\n"
+        )
+
+    changed = write_atomic_if_changed(hook_path, hook_content)
+    os.chmod(hook_path, 0o755)
+    if chained_user_hook.is_file():
+        return "chained" if changed else "unchanged (chained)"
+    return "installed" if changed else "unchanged"
+
+
+def sync_all(
+    repo_root: Path,
+    home: Path,
+    mode: str,
+    skip_shell_rc: bool,
+    quiet: bool,
+) -> int:
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    skills_src = repo_root / "global" / "skills"
+    rules_src = repo_root / "global" / "rules" / "global-base.md"
+    omp_ext_src = repo_root / "adapters" / "oh-my-pi" / "os-capture-ext.ts"
+
+    bin_linked, bin_unchanged = _sync_bin_links(repo_root, home, ts)
+    summary: list[str] = [f"bin symlinks: linked={bin_linked}, unchanged={bin_unchanged}"]
+
+    # 1. Claude Code (~/.claude)
+    claude_dir = home / ".claude"
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    claude_skills = _sync_skills(skills_src, claude_dir, mode, ts)
+    claude_rules = _sync_rules_file(repo_root, rules_src, claude_dir, "CLAUDE.md", mode, ts)
+    claude_settings = _merge_claude_settings(claude_dir, ts, quiet)
+    summary.append(
+        f"claude: skills={claude_skills}, CLAUDE.md={claude_rules}, settings={claude_settings}"
+    )
+
+    # 2. Codex (~/.codex) — never touch config.toml
+    codex_dir = home / ".codex"
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    codex_skills = _sync_skills(skills_src, codex_dir, mode, ts)
+    codex_rules = _sync_rules_file(repo_root, rules_src, codex_dir, "AGENTS.md", mode, ts)
+    summary.append(f"codex: skills={codex_skills}, AGENTS.md={codex_rules}")
+
+    # 3. oh-my-pi & pi (~/.omp/agent, ~/.pi/agent)
+    for label, agent_dir in (("omp", home / ".omp" / "agent"), ("pi", home / ".pi" / "agent")):
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        a_skills = _sync_skills(skills_src, agent_dir, mode, ts)
+        a_rules = _sync_rules_file(repo_root, rules_src, agent_dir, "AGENTS.md", mode, ts)
+        ext_dst = agent_dir / "extensions" / "os-capture-ext.ts"
+        ext_status = _ensure_symlink(omp_ext_src, ext_dst, ts)
+        summary.append(
+            f"{label}: skills={a_skills}, AGENTS.md={a_rules}, ext={ext_status}"
+        )
+
+    # 4. Antigravity (~/.gemini/antigravity and optional ~/.agy)
+    agy_targets = [home / ".gemini" / "antigravity"]
+    if (home / ".agy").is_dir():
+        agy_targets.append(home / ".agy")
+
+    for agy_dir in agy_targets:
+        agy_dir.mkdir(parents=True, exist_ok=True)
+        g_skills = _sync_skills(skills_src, agy_dir, mode, ts)
+        g_rules = _sync_rules_file(repo_root, rules_src, agy_dir, "AGENTS.md", mode, ts)
+        summary.append(f"agy({agy_dir}): skills={g_skills}, AGENTS.md={g_rules}")
+
+    # 5. env.sh & shell RCs
+    summary.extend(_sync_env_and_rc(repo_root, home, skip_shell_rc))
+
+    # 6. Repo pre-commit hook
+    hook_status = _install_repo_pre_commit(repo_root, ts, quiet)
+    summary.append(f"pre-commit: {hook_status}")
+
+    if not quiet:
+        print(f"os-sync-agents completed (mode={mode}, repo={repo_root}, home={home}):")
+        for line in summary:
+            print(f"  - {line}")
+
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="os-sync-agents",
+        description="Sync ArousOS CLIs, global rules/skills, hooks, and shell env to all 4 agents.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        help="Path to the ArousOS repository root.",
+    )
+    parser.add_argument(
+        "--home",
+        type=Path,
+        default=Path.home(),
+        help="Target home directory (default: current user's HOME).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("safe", "replace"),
+        default="safe",
+        help="safe merges with existing skills/rules; replace swaps via .bak symlinks.",
+    )
+    parser.add_argument(
+        "--skip-shell-rc",
+        action="store_true",
+        help="Do not modify .zshrc or .bashrc.",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress summary output.",
+    )
+    args = parser.parse_args()
+
+    repo_root = resolve_repo_root(args.repo_root)
+    home = args.home.expanduser().resolve()
+    return sync_all(
+        repo_root=repo_root,
+        home=home,
+        mode=args.mode,
+        skip_shell_rc=args.skip_shell_rc,
+        quiet=args.quiet,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())
