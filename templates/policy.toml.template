@@ -1,0 +1,31 @@
+# ArousOS v2.6 Host-Only Policy Configuration
+# Installed at ~/.config/engineering-os/policy.toml (overridable via $OS_POLICY_FILE).
+# Repository files and inline HTML comments cannot bypass or raise these bounds.
+
+[capture]
+exclude_paths = ["~/.orca/bots/**"]
+exclude_env_vars = ["ORCA_BOT_DAEMON=1", "SUPERSET_BOT_RUNTIME"]
+
+[[capture.ignore_exit_rules]]
+project_id = "orca-bots"
+command_regex = "collect-friction\\.mjs.*--precheck"
+exit_codes = [1]
+
+[budgets.defaults]
+warn = 500
+hard = 800
+absolute_max = 1200
+
+[budgets.projects]
+# Bounded per-project router budget overrides (hard is always clamped <= absolute_max).
+# [budgets.projects.example-repo]
+# warn = 500
+# hard = 800
+
+[projects]
+# Managed automatically by `os-init-project --adopt`.
+# [projects.example-repo]
+# canonical_root = "~/work/git/example-repo"
+# display_name = "example-repo"
+# stack = "python"
+# adopted_at = "2026-12-06T00:00:00Z"

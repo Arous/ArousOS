@@ -21,7 +21,6 @@ try:
         sys.path.insert(0, str(_REPO_ROOT))
 
     from lib.common import (  # noqa: E402
-        detect_git_context,
         record_event,
         resolve_repo_root,
     )
@@ -103,49 +102,66 @@ def _text_from_value(val: Any) -> str:
 def _parse_hook_payload(raw_stdin: str) -> dict[str, Any]:
     """Parse Claude, OMP/Pi, or generic hook JSON payloads safely."""
     raw = raw_stdin.strip()
+    empty: dict[str, Any] = {
+        "is_error": False,
+        "summary": "",
+        "bad_snippet": "",
+        "tool_name": "",
+        "session_id": None,
+        "cwd": None,
+        "command": "",
+        "exit_code": None,
+        "os_run_active": False,
+        "payload_env": None,
+    }
     if not raw:
-        return {
-            "is_error": False,
-            "summary": "",
-            "bad_snippet": "",
-            "tool_name": "",
-            "session_id": None,
-            "cwd": None,
-        }
+        return empty
 
     try:
         data = json.loads(raw)
     except Exception:
-        return {
-            "is_error": False,
-            "summary": raw[:500],
-            "bad_snippet": "",
-            "tool_name": "",
-            "session_id": None,
-            "cwd": None,
-        }
+        return {**empty, "summary": raw[:500]}
 
     if not isinstance(data, dict):
-        return {
-            "is_error": False,
-            "summary": str(data)[:500],
-            "bad_snippet": "",
-            "tool_name": "",
-            "session_id": None,
-            "cwd": None,
-        }
+        return {**empty, "summary": str(data)[:500]}
 
     tool_name = str(data.get("tool_name") or data.get("toolName") or "").strip()
     tool_input = data.get("tool_input") if "tool_input" in data else data.get("input")
+    if tool_input is None and "toolInput" in data:
+        tool_input = data.get("toolInput")
     tool_response = data.get("tool_response")
     details = data.get("details")
     result = data.get("result")
 
+    command = ""
+    for cand in (tool_input, data.get("input"), data.get("toolInput"), data):
+        if isinstance(cand, dict):
+            cmd_val = cand.get("command")
+            if isinstance(cmd_val, str) and cmd_val.strip():
+                command = cmd_val.strip()
+                break
+
     cwd: str | None = None
-    if isinstance(data.get("cwd"), str) and data["cwd"].strip():
-        cwd = data["cwd"].strip()
-    elif isinstance(tool_input, dict) and isinstance(tool_input.get("cwd"), str):
-        cwd = tool_input["cwd"].strip() or None
+    for container in (data, tool_input, data.get("context")):
+        if isinstance(container, dict) and isinstance(container.get("cwd"), str):
+            stripped = container["cwd"].strip()
+            if stripped:
+                cwd = stripped
+                break
+
+    payload_env: dict[str, str] | None = None
+    raw_env = data.get("env")
+    if not isinstance(raw_env, dict) and isinstance(data.get("context"), dict):
+        raw_env = data["context"].get("env")
+    if isinstance(raw_env, dict):
+        payload_env = {str(k): str(v) for k, v in raw_env.items() if v is not None}
+
+    os_run_active = (
+        (payload_env is not None and payload_env.get("OS_RUN_ACTIVE") == "1")
+        or str(data.get("OS_RUN_ACTIVE", "")).strip() == "1"
+        or data.get("os_run_active") is True
+        or str(data.get("os_run_active", "")).strip() == "1"
+    )
 
     session_id: str | None = None
     for s_key in ("session_id", "sessionId", "thread_id", "threadId"):
@@ -200,8 +216,8 @@ def _parse_hook_payload(raw_stdin: str) -> dict[str, Any]:
     bad_parts: list[str] = []
     if tool_name:
         bad_parts.append(f"tool={tool_name}")
-    if isinstance(tool_input, dict) and tool_input.get("command"):
-        bad_parts.append(f"cmd={tool_input['command']}")
+    if command:
+        bad_parts.append(f"cmd={command}")
     elif tool_input:
         bad_parts.append(_text_from_value(tool_input)[:400])
     if exit_code is not None:
@@ -214,6 +230,10 @@ def _parse_hook_payload(raw_stdin: str) -> dict[str, Any]:
         "tool_name": tool_name,
         "session_id": session_id,
         "cwd": cwd,
+        "command": command,
+        "exit_code": exit_code,
+        "os_run_active": os_run_active,
+        "payload_env": payload_env,
     }
 
 
@@ -251,6 +271,9 @@ def _build_parser() -> argparse.ArgumentParser:
     rec.add_argument("--session", default=None, help="Explicit session ID.")
     rec.add_argument("--branch", default=None, help="Explicit git branch.")
     rec.add_argument("--project", default=None, help="Explicit project name.")
+    rec.add_argument("--cwd", default=None, help="Optional working directory for project identity.")
+    rec.add_argument("--command", default="", help="Optional command string.")
+    rec.add_argument("--exit-code", type=int, default=None, help="Optional exit code.")
     rec.add_argument("--fingerprint", default=None, help="Explicit normalized fingerprint.")
     rec.add_argument(
         "--source",
@@ -263,8 +286,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _run_hook(args: argparse.Namespace) -> int:
+    if os.environ.get("OS_RUN_ACTIVE") == "1":
+        return 0
+
     raw_stdin = _read_optional_stdin()
     parsed = _parse_hook_payload(raw_stdin)
+    if parsed["os_run_active"]:
+        return 0
     if not parsed["is_error"] and not args.force:
         return 0
 
@@ -274,7 +302,11 @@ def _run_hook(args: argparse.Namespace) -> int:
         else "Forced hook capture"
     )
     repo_root = resolve_repo_root(args.repo_root)
-    project_name, git_branch = detect_git_context(parsed["cwd"])
+    merged_env = (
+        {**os.environ, **parsed["payload_env"]}
+        if parsed["payload_env"] is not None
+        else None
+    )
 
     record_event(
         source="hook",
@@ -283,10 +315,12 @@ def _run_hook(args: argparse.Namespace) -> int:
         bad_snippet=parsed["bad_snippet"],
         agent_name=args.agent,
         session_id=parsed["session_id"],
-        git_branch=git_branch,
-        project_name=project_name,
         repo_root=repo_root,
         update_metrics=True,
+        cwd=parsed["cwd"],
+        command=parsed["command"],
+        exit_code=parsed["exit_code"],
+        env=merged_env,
     )
     return 0
 
@@ -308,10 +342,16 @@ def _run_record(args: argparse.Namespace) -> int:
             fingerprint=args.fingerprint,
             repo_root=repo_root,
             update_metrics=True,
+            cwd=args.cwd if args.cwd is not None else Path.cwd(),
+            command=args.command,
+            exit_code=args.exit_code,
         )
     except Exception as exc:
         print(f"os-capture: failed to record event: {exc}", file=sys.stderr)
         return 1
+    if fp is None:
+        print("Skipped event capture per host policy.toml.")
+        return 0
     print(f"Recorded {args.source} event [{args.severity}] fingerprint={fp}")
     return 0
 

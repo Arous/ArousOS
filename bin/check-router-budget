@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate AGENTS.md / AGENTS.router.md token budget and zero-code-block rule."""
+"""Validate AGENTS.md / AGENTS.router.md calibrated proxy budgets and zero-fence rule."""
 
 from __future__ import annotations
 
@@ -14,7 +14,12 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from lib.common import (  # noqa: E402
-    ROUTER_TOKEN_LIMIT,
+    ABSOLUTE_MAX_TOKENS,
+    DEFAULT_HARD_TOKENS,
+    TOKEN_ESTIMATOR_ID,
+    load_policy,
+    resolve_project_budget,
+    resolve_project_identity,
     resolve_repo_root,
     validate_router_text,
 )
@@ -27,48 +32,181 @@ def _default_target() -> Path:
     return resolve_repo_root() / "templates" / "AGENTS.router.md"
 
 
-def _check_file(path: Path, max_tokens: int) -> dict[str, Any]:
+def _resolve_bounds(
+    policy: dict[str, Any],
+    project_id: str | None,
+    warn_override: int | None,
+    max_override: int | None,
+    allow_unbounded: bool,
+) -> tuple[int, int, int, str | None]:
+    warn_limit, hard_limit, abs_max = resolve_project_budget(policy, project_id)
+    clamp_warning: str | None = None
+
+    if max_override is not None:
+        if allow_unbounded:
+            hard_limit = max(1, max_override)
+            abs_max = max(abs_max, hard_limit)
+        else:
+            if max_override > abs_max:
+                clamp_warning = (
+                    f"--max-tokens {max_override} clamped to absolute_max={abs_max}"
+                )
+            hard_limit = max(1, min(max_override, abs_max))
+
+    if warn_override is not None:
+        warn_limit = max(1, min(warn_override, hard_limit))
+    else:
+        warn_limit = max(1, min(warn_limit, hard_limit))
+
+    return (warn_limit, hard_limit, abs_max, clamp_warning)
+
+
+def _error_result(
+    label: str,
+    project_id: str | None,
+    warn_limit: int,
+    hard_limit: int,
+    abs_max: int,
+    message: str,
+) -> dict[str, Any]:
+    return {
+        "file": label,
+        "project_id": project_id or "",
+        "ok": False,
+        "warn": False,
+        "tokens": 0,
+        "proxy_tokens": 0,
+        "estimator": TOKEN_ESTIMATOR_ID,
+        "limit": hard_limit,
+        "warn_limit": warn_limit,
+        "hard_limit": hard_limit,
+        "absolute_max": abs_max,
+        "has_code_block": False,
+        "errors": [message],
+        "warnings": [],
+    }
+
+
+def _check_text(
+    text: str,
+    label: str,
+    project_id: str | None,
+    warn_limit: int,
+    hard_limit: int,
+    abs_max: int,
+    allow_unbounded: bool,
+) -> dict[str, Any]:
+    result = validate_router_text(
+        text,
+        warn_limit=warn_limit,
+        hard_limit=hard_limit,
+        absolute_max=abs_max,
+        allow_unbounded=allow_unbounded,
+    )
+    result["file"] = label
+    result["project_id"] = project_id or ""
+    return result
+
+
+def _check_file(
+    path: Path,
+    policy: dict[str, Any],
+    explicit_project_id: str | None,
+    warn_override: int | None,
+    max_override: int | None,
+    allow_unbounded: bool,
+) -> tuple[dict[str, Any], str | None]:
+    project_id = explicit_project_id
+    if not project_id:
+        parent = path.parent if path.parent.exists() else Path.cwd()
+        project_id = resolve_project_identity(parent)["project_id"]
+
+    warn_limit, hard_limit, abs_max, clamp_warning = _resolve_bounds(
+        policy,
+        project_id,
+        warn_override,
+        max_override,
+        allow_unbounded,
+    )
+
     if not path.exists() or not path.is_file():
-        return {
-            "file": str(path),
-            "ok": False,
-            "tokens": 0,
-            "limit": max_tokens,
-            "has_code_block": False,
-            "errors": [f"File not found: {path}"],
-        }
+        return (
+            _error_result(
+                str(path),
+                project_id,
+                warn_limit,
+                hard_limit,
+                abs_max,
+                f"File not found: {path}",
+            ),
+            clamp_warning,
+        )
+
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
-        return {
-            "file": str(path),
-            "ok": False,
-            "tokens": 0,
-            "limit": max_tokens,
-            "has_code_block": False,
-            "errors": [f"Failed to read {path}: {exc}"],
-        }
+        return (
+            _error_result(
+                str(path),
+                project_id,
+                warn_limit,
+                hard_limit,
+                abs_max,
+                f"Failed to read {path}: {exc}",
+            ),
+            clamp_warning,
+        )
 
-    result = validate_router_text(text, limit=max_tokens)
-    result["file"] = str(path)
-    return result
+    return (
+        _check_text(
+            text,
+            str(path),
+            project_id,
+            warn_limit,
+            hard_limit,
+            abs_max,
+            allow_unbounded,
+        ),
+        clamp_warning,
+    )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="check-router-budget",
-        description="Verify router markdown stays within token budget and has no code blocks.",
+        description="Verify router markdown stays within calibrated proxy budget and has no code blocks.",
     )
     parser.add_argument(
         "files",
         nargs="*",
-        help="Router files to validate (defaults to ./AGENTS.md or <repo>/templates/AGENTS.router.md).",
+        help="Router files to validate (or optional label when using --stdin).",
+    )
+    parser.add_argument(
+        "--stdin",
+        action="store_true",
+        help="Read router markdown from stdin instead of files.",
+    )
+    parser.add_argument(
+        "--project-id",
+        default=None,
+        help="Explicit project_id for policy.toml budget lookup.",
+    )
+    parser.add_argument(
+        "--warn-tokens",
+        type=int,
+        default=None,
+        help="Warning proxy token threshold (clamped <= hard limit).",
     )
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=ROUTER_TOKEN_LIMIT,
-        help=f"Maximum allowed estimated tokens (default: {ROUTER_TOKEN_LIMIT}).",
+        default=None,
+        help=f"Hard proxy token limit (clamped <= {ABSOLUTE_MAX_TOKENS} unless --allow-unbounded).",
+    )
+    parser.add_argument(
+        "--allow-unbounded",
+        action="store_true",
+        help=f"Allow CLI limits above {ABSOLUTE_MAX_TOKENS} proxy tokens outside hooks.",
     )
     parser.add_argument(
         "--json",
@@ -78,16 +216,77 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    targets = [Path(f) for f in args.files] if args.files else [_default_target()]
-    results = [_check_file(path, args.max_tokens) for path in targets]
+    policy = load_policy()
+    results: list[dict[str, Any]] = []
+    clamp_warnings: list[str] = []
+
+    if args.stdin:
+        label = args.files[0] if args.files else "stdin"
+        project_id = args.project_id
+        if not project_id and args.files:
+            cand_parent = Path(args.files[0]).parent
+            if cand_parent.exists():
+                project_id = resolve_project_identity(cand_parent)["project_id"]
+
+        warn_limit, hard_limit, abs_max, clamp_warning = _resolve_bounds(
+            policy,
+            project_id,
+            args.warn_tokens,
+            args.max_tokens,
+            args.allow_unbounded,
+        )
+        if clamp_warning:
+            clamp_warnings.append(clamp_warning)
+        text = sys.stdin.read()
+        results.append(
+            _check_text(
+                text,
+                label,
+                project_id,
+                warn_limit,
+                hard_limit,
+                abs_max,
+                args.allow_unbounded,
+            )
+        )
+    else:
+        targets = [Path(f) for f in args.files] if args.files else [_default_target()]
+        for path in targets:
+            res, clamp_warning = _check_file(
+                path,
+                policy,
+                args.project_id,
+                args.warn_tokens,
+                args.max_tokens,
+                args.allow_unbounded,
+            )
+            results.append(res)
+            if clamp_warning and clamp_warning not in clamp_warnings:
+                clamp_warnings.append(clamp_warning)
+
+    for cwarn in clamp_warnings:
+        print(f"[WARN] {cwarn}", file=sys.stderr)
+
     all_ok = all(r["ok"] for r in results)
+    any_warn = any(r.get("warn", False) for r in results)
+    top_max = (
+        results[0]["hard_limit"]
+        if len(results) == 1
+        else max((r["hard_limit"] for r in results), default=DEFAULT_HARD_TOKENS)
+    )
+
+    for res in results:
+        for w in res.get("warnings", []):
+            print(f"[WARN] {w}", file=sys.stderr)
 
     if args.json_output:
         print(
             json.dumps(
                 {
                     "ok": all_ok,
-                    "max_tokens": args.max_tokens,
+                    "warn": any_warn,
+                    "estimator": TOKEN_ESTIMATOR_ID,
+                    "max_tokens": top_max,
                     "results": results,
                 },
                 ensure_ascii=False,
@@ -99,7 +298,8 @@ def main() -> int:
             status = "OK" if res["ok"] else "FAIL"
             print(
                 f"[{status}] {res['file']}: "
-                f"{res['tokens']}/{res['limit']} tokens, "
+                f"{res['proxy_tokens']}/{res['hard_limit']} proxy_tokens "
+                f"(warn={res['warn_limit']}, estimator={res['estimator']}), "
                 f"code_blocks={res['has_code_block']}"
             )
             for err in res["errors"]:

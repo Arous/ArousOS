@@ -1,43 +1,93 @@
 #!/usr/bin/env python3
-"""Initialize Tier 2 project workspace with AGENTS.md router, symlinks, invariants, and hook."""
+"""Adopt or scaffold Tier 2 project workspaces with zero-lock-in host registration."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 _REPO_HINT = Path(__file__).resolve().parent.parent
 if str(_REPO_HINT) not in sys.path:
     sys.path.insert(0, str(_REPO_HINT))
 
 from lib.common import (  # noqa: E402
+    ABSOLUTE_MAX_TOKENS,
+    load_policy,
+    resolve_policy_path,
+    resolve_project_budget,
+    resolve_project_identity,
     resolve_repo_root,
+    save_policy_atomic,
     validate_router_text,
     write_atomic_if_changed,
 )
 
-PROJECT_PRE_COMMIT_HOOK = """\
-#!/bin/sh
-set -e
-export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
-REPO_TOP="$(git rev-parse --show-toplevel)"
-if [ -f "$REPO_TOP/AGENTS.md" ] && [ -e "$REPO_TOP/.agent/rules/00-router.md" ]; then
-  if command -v check-router-budget >/dev/null 2>&1; then
-    check-router-budget "$REPO_TOP/AGENTS.md"
-  elif [ -x "$HOME/.local/bin/check-router-budget" ]; then
-    "$HOME/.local/bin/check-router-budget" "$REPO_TOP/AGENTS.md"
-  elif [ -x "${OS_HOME:-$HOME/my-engineering-os}/bin/check-router-budget" ]; then
-    "${OS_HOME:-$HOME/my-engineering-os}/bin/check-router-budget" "$REPO_TOP/AGENTS.md"
-  else
-    echo "check-router-budget not found in PATH or OS_HOME" >&2
-    exit 1
-  fi
-fi
-"""
+_HOOK_MARKER = "# arousos-managed: pre-commit"
+_IGNORED_SCAN_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "target",
+        "__pycache__",
+        "dist",
+        "build",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
+
+
+def _render_project_pre_commit_hook(project_id: str) -> str:
+    quoted_pid = shlex.quote(project_id)
+    return (
+        "#!/bin/sh\n"
+        f"{_HOOK_MARKER}\n"
+        f"PROJECT_ID={quoted_pid}\n"
+        'HOOK_DIR="$(dirname "$0")"\n'
+        "\n"
+        'if git diff --cached --name-only --diff-filter=ACMR | grep -Fxq "AGENTS.md"; then\n'
+        '  CHECK_BIN=""\n'
+        '  if command -v check-router-budget >/dev/null 2>&1; then\n'
+        '    CHECK_BIN="check-router-budget"\n'
+        '  elif [ -x "$HOME/.local/bin/check-router-budget" ]; then\n'
+        '    CHECK_BIN="$HOME/.local/bin/check-router-budget"\n'
+        '  elif [ -x "${OS_HOME:-$HOME/my-engineering-os}/bin/check-router-budget" ]; then\n'
+        '    CHECK_BIN="${OS_HOME:-$HOME/my-engineering-os}/bin/check-router-budget"\n'
+        "  fi\n"
+        "\n"
+        '  if [ -n "$CHECK_BIN" ]; then\n'
+        '    if ! command -v python3 >/dev/null 2>&1; then\n'
+        '      export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"\n'
+        "    fi\n"
+        '    if ! git show :AGENTS.md | "$CHECK_BIN" --stdin --project-id "$PROJECT_ID"; then\n'
+        "      exit 1\n"
+        "    fi\n"
+        "  else\n"
+        '    echo "Warning: check-router-budget not found; skipping AGENTS.md router budget check." >&2\n'
+        "  fi\n"
+        "fi\n"
+        "\n"
+        'if [ -x "$HOOK_DIR/pre-commit.user" ]; then\n'
+        '  "$HOOK_DIR/pre-commit.user" "$@"\n'
+        "  exit $?\n"
+        "fi\n"
+        "exit 0\n"
+    )
+
+
+def _is_managed_hook(text: str) -> bool:
+    return _HOOK_MARKER in text or "check-router-budget" in text
 
 
 def _ensure_relative_symlink(link_path: Path, rel_target: str, force: bool) -> str:
@@ -66,9 +116,11 @@ def _ensure_relative_symlink(link_path: Path, rel_target: str, force: bool) -> s
 def _copy_if_absent(src: Path, dst: Path, force: bool) -> str:
     if not src.is_file():
         return "missing_template"
-    if dst.exists() and not force:
+    if os.path.lexists(dst) and not force:
         return "kept_existing"
     content = src.read_text(encoding="utf-8")
+    if dst.is_symlink():
+        dst.unlink()
     changed = write_atomic_if_changed(dst, content)
     return "written" if changed else "unchanged"
 
@@ -81,22 +133,129 @@ def _resolve_template(templates_dir: Path, *candidates: str) -> Path:
     return templates_dir / candidates[0]
 
 
-def _check_router_budget(repo_root: Path, agents_md: Path) -> tuple[bool, str]:
-    budget_cli = repo_root / "bin" / "check-router-budget"
-    if budget_cli.is_file():
-        proc = subprocess.run(
-            [sys.executable, str(budget_cli), str(agents_md)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        msg = (proc.stdout + proc.stderr).strip()
-        return (proc.returncode == 0, msg)
+def _detect_stack(target_dir: Path) -> str:
+    """Detect primary project stack read-only without mutating target_dir."""
+    if not target_dir.is_dir():
+        return "mixed"
 
-    res = validate_router_text(agents_md.read_text(encoding="utf-8"))
-    if res["ok"]:
-        return (True, f"[OK] {agents_md}: {res['tokens']}/{res['limit']} tokens")
-    return (False, "; ".join(res["errors"]))
+    manifest_stacks: set[str] = set()
+    if any((target_dir / name).is_file() for name in ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile")):
+        manifest_stacks.add("python")
+    if any((target_dir / name).is_file() for name in ("package.json", "tsconfig.json", "deno.json")):
+        manifest_stacks.add("nodejs")
+    if (target_dir / "Cargo.toml").is_file():
+        manifest_stacks.add("rust")
+    if (target_dir / "go.mod").is_file():
+        manifest_stacks.add("go")
+
+    if len(manifest_stacks) == 1:
+        return next(iter(manifest_stacks))
+    if len(manifest_stacks) > 1:
+        return "mixed"
+
+    ext_stacks: set[str] = set()
+    scanned = 0
+    for root, dirs, files in os.walk(target_dir, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in _IGNORED_SCAN_DIRS and not d.startswith("."))
+        for fname in sorted(files):
+            scanned += 1
+            if scanned > 600:
+                break
+            fpath = Path(root) / fname
+            suffix = fpath.suffix.lower()
+            if suffix in (".py", ".pyi"):
+                ext_stacks.add("python")
+            elif suffix in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"):
+                ext_stacks.add("nodejs")
+            elif suffix == ".rs":
+                ext_stacks.add("rust")
+            elif suffix == ".go":
+                ext_stacks.add("go")
+            elif suffix in (".sh", ".bash", ".zsh"):
+                ext_stacks.add("shell")
+            elif not suffix and os.access(fpath, os.X_OK):
+                try:
+                    with fpath.open("rb") as fh:
+                        first_line = fh.readline(128).decode("utf-8", errors="ignore").lower()
+                    if first_line.startswith("#!"):
+                        if "python" in first_line:
+                            ext_stacks.add("python")
+                        elif "node" in first_line or "bun" in first_line or "deno" in first_line:
+                            ext_stacks.add("nodejs")
+                        elif any(tok in first_line for tok in ("/sh", "/bash", "/zsh", " sh", " bash")):
+                            ext_stacks.add("shell")
+                except OSError:
+                    pass
+        if scanned > 600:
+            break
+
+    if len(ext_stacks) == 1:
+        return next(iter(ext_stacks))
+    return "mixed"
+
+
+def _diagnose_router(
+    target_dir: Path,
+    policy: dict[str, Any],
+    project_id: str,
+) -> dict[str, Any]:
+    """Run read-only router diagnostic on AGENTS.md (or CLAUDE.md note)."""
+    warn_limit, hard_limit, abs_max = resolve_project_budget(policy, project_id)
+    agents_md = target_dir / "AGENTS.md"
+    claude_md = target_dir / "CLAUDE.md"
+
+    claude_status = "missing"
+    if claude_md.is_symlink():
+        try:
+            claude_status = f"symlink->{os.readlink(claude_md)}"
+        except OSError:
+            claude_status = "symlink"
+    elif claude_md.is_file():
+        try:
+            ctext = claude_md.read_text(encoding="utf-8", errors="ignore")
+            claude_status = "@AGENTS.md" if "@AGENTS.md" in ctext else "regular_file"
+        except OSError:
+            claude_status = "regular_file"
+
+    if not agents_md.is_file():
+        return {
+            "present": False,
+            "file": str(agents_md),
+            "claude_status": claude_status,
+            "ok": False,
+            "warn": False,
+            "proxy_tokens": 0,
+            "warn_limit": warn_limit,
+            "hard_limit": hard_limit,
+            "absolute_max": abs_max,
+            "has_code_block": False,
+            "warnings": [],
+            "errors": ["AGENTS.md not found"],
+        }
+
+    text = agents_md.read_text(encoding="utf-8", errors="replace")
+    res = validate_router_text(
+        text,
+        warn_limit=warn_limit,
+        hard_limit=hard_limit,
+        absolute_max=abs_max,
+    )
+    proxy_tokens = int(res.get("proxy_tokens", res.get("tokens", 0)))
+    return {
+        "present": True,
+        "file": str(agents_md),
+        "claude_status": claude_status,
+        "ok": bool(res.get("ok", False)),
+        "warn": bool(res.get("warn", False)),
+        "proxy_tokens": proxy_tokens,
+        "estimator": res.get("estimator", "stdlib-bpe-proxy-v2"),
+        "warn_limit": int(res.get("warn_limit", warn_limit)),
+        "hard_limit": int(res.get("hard_limit", hard_limit)),
+        "absolute_max": int(res.get("absolute_max", abs_max)),
+        "has_code_block": bool(res.get("has_code_block", False)),
+        "warnings": list(res.get("warnings", [])),
+        "errors": list(res.get("errors", [])),
+    }
 
 
 def _resolve_project_hooks_dir(target_dir: Path) -> tuple[Path | None, bool]:
@@ -115,7 +274,18 @@ def _resolve_project_hooks_dir(target_dir: Path) -> tuple[Path | None, bool]:
             raw_hp = Path(local_hp.stdout.strip()).expanduser()
             if raw_hp.is_absolute():
                 return (raw_hp, False)
-            return ((target_dir / raw_hp).resolve(), False)
+            top_proc = subprocess.run(
+                ["git", "-C", str(target_dir), "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            base = (
+                Path(top_proc.stdout.strip())
+                if top_proc.returncode == 0 and top_proc.stdout.strip()
+                else target_dir
+            )
+            return ((base / raw_hp).resolve(), False)
 
         eff_hp = subprocess.run(
             ["git", "-C", str(target_dir), "config", "--get", "core.hooksPath"],
@@ -150,7 +320,26 @@ def _resolve_project_hooks_dir(target_dir: Path) -> tuple[Path | None, bool]:
     return (git_dir / "hooks", False)
 
 
-def _install_git_pre_commit(target_dir: Path, force: bool) -> str:
+def _inspect_hook_status(target_dir: Path) -> str:
+    hooks_dir, is_global = _resolve_project_hooks_dir(target_dir)
+    if is_global:
+        return "global_core_hooksPath"
+    if hooks_dir is None:
+        return "no_git"
+    hook_path = hooks_dir / "pre-commit"
+    chained_user = hooks_dir / "pre-commit.user"
+    if not os.path.lexists(hook_path):
+        return "none"
+    try:
+        content = hook_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return "present_unreadable"
+    if _is_managed_hook(content):
+        return "managed_chained" if os.path.lexists(chained_user) else "managed"
+    return "custom_user_hook"
+
+
+def _install_git_pre_commit(target_dir: Path, project_id: str, force: bool) -> str:
     hooks_dir, is_global = _resolve_project_hooks_dir(target_dir)
     if is_global:
         print(
@@ -170,83 +359,314 @@ def _install_git_pre_commit(target_dir: Path, force: bool) -> str:
             existing = hook_path.read_text(encoding="utf-8")
         except OSError:
             existing = ""
-        if "check-router-budget" in existing:
-            if not force:
-                return "unchanged"
-        elif existing.strip():
-            if not force:
+        if not _is_managed_hook(existing) and existing.strip():
+            if os.path.lexists(chained_user) and not force:
                 print(
-                    f"Warning: existing pre-commit hook preserved at {hook_path} "
-                    "(pass --force to chain check-router-budget).",
+                    f"Warning: existing pre-commit and pre-commit.user preserved at {hooks_dir} "
+                    "(pass --force to replace pre-commit.user).",
                     file=sys.stderr,
                 )
                 return "kept_existing"
+            if hook_path.is_symlink():
+                hook_path.unlink()
             write_atomic_if_changed(chained_user, existing)
             os.chmod(chained_user, 0o755)
 
-    hook_content = PROJECT_PRE_COMMIT_HOOK
-    if chained_user.is_file():
-        hook_content = (
-            PROJECT_PRE_COMMIT_HOOK.rstrip()
-            + '\nHOOK_DIR="$(dirname "$0")"\n'
-            + 'if [ -x "$HOOK_DIR/pre-commit.user" ]; then\n'
-            + '  "$HOOK_DIR/pre-commit.user" "$@"\n'
-            + "fi\n"
-        )
-
+    hook_content = _render_project_pre_commit_hook(project_id)
+    if hook_path.is_symlink():
+        hook_path.unlink()
     changed = write_atomic_if_changed(hook_path, hook_content)
     os.chmod(hook_path, 0o755)
-    if chained_user.is_file():
+    if os.path.lexists(chained_user):
         return "chained" if changed else "unchanged (chained)"
     return "installed" if changed else "unchanged"
 
 
-def init_project(target_dir: Path, repo_root: Path, force: bool) -> int:
-    target_dir.mkdir(parents=True, exist_ok=True)
+def _uninstall_git_pre_commit(target_dir: Path, force: bool) -> str:
+    hooks_dir, is_global = _resolve_project_hooks_dir(target_dir)
+    if is_global:
+        print(
+            "Warning: skipping pre-commit uninstall inside shared global core.hooksPath.",
+            file=sys.stderr,
+        )
+        return "skipped (global core.hooksPath)"
+    if hooks_dir is None:
+        return "skipped (no .git)"
+
+    hook_path = hooks_dir / "pre-commit"
+    chained_user = hooks_dir / "pre-commit.user"
+    has_hook = os.path.lexists(hook_path)
+    has_user = os.path.lexists(chained_user)
+
+    if has_hook:
+        try:
+            existing = hook_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            existing = ""
+        managed = _is_managed_hook(existing)
+    else:
+        managed = True
+
+    if has_user:
+        if has_hook and not managed and not force:
+            print(
+                f"Warning: {hook_path} is not OS-managed; keeping it and preserving {chained_user}.",
+                file=sys.stderr,
+            )
+            return "kept_existing (non-OS pre-commit)"
+        if has_hook:
+            hook_path.unlink()
+        chained_user.replace(hook_path)
+        if hook_path.is_file() and not hook_path.is_symlink():
+            os.chmod(hook_path, 0o755)
+        return "restored (pre-commit.user -> pre-commit)"
+
+    if not has_hook:
+        return "unchanged (no hook)"
+
+    if not managed and not force:
+        print(
+            f"Warning: {hook_path} is not OS-managed; leaving untouched (pass --force to remove).",
+            file=sys.stderr,
+        )
+        return "kept_existing (non-OS pre-commit)"
+
+    hook_path.unlink()
+    return "removed"
+
+
+def _register_project_in_policy(
+    identity: dict[str, str],
+    stack: str,
+) -> tuple[dict[str, Any], Path]:
+    policy_path = resolve_policy_path()
+    policy = load_policy(policy_path)
+    projects = policy.setdefault("projects", {})
+    pid = identity["project_id"]
+    existing = projects.get(pid) if isinstance(projects.get(pid), dict) else {}
+    canonical_root = identity["canonical_root"]
+    display_name = Path(canonical_root).name or identity.get("checkout_name") or pid
+    adopted_at = str(existing.get("adopted_at") or "").strip()
+    if not adopted_at:
+        adopted_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    projects[pid] = {
+        "canonical_root": canonical_root,
+        "display_name": display_name,
+        "stack": stack,
+        "adopted_at": adopted_at,
+    }
+    saved_path = save_policy_atomic(policy, policy_path)
+    return (policy, saved_path)
+
+
+def _adopt_project(
+    target_dir: Path,
+    install_hook: bool,
+    uninstall_hook: bool,
+    force: bool,
+    as_json: bool,
+) -> int:
+    if not target_dir.is_dir():
+        msg = f"Error: target directory does not exist: {target_dir}"
+        if as_json:
+            print(json.dumps({"ok": False, "mode": "adopt", "error": msg}, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+
+    identity = resolve_project_identity(target_dir)
+    stack = _detect_stack(target_dir)
+    policy, policy_path = _register_project_in_policy(identity, stack)
+    diag = _diagnose_router(target_dir, policy, identity["project_id"])
+
+    if install_hook:
+        hook_status = _install_git_pre_commit(target_dir, identity["project_id"], force=force)
+    elif uninstall_hook:
+        hook_status = _uninstall_git_pre_commit(target_dir, force=force)
+    else:
+        hook_status = _inspect_hook_status(target_dir)
+
+    payload = {
+        "ok": True,
+        "mode": "adopt",
+        "target_dir": str(target_dir),
+        "project_id": identity["project_id"],
+        "canonical_root": identity["canonical_root"],
+        "checkout_name": identity["checkout_name"],
+        "git_branch": identity["git_branch"],
+        "stack": stack,
+        "policy_path": str(policy_path),
+        "router_diagnostic": diag,
+        "hook_status": hook_status,
+        "repo_mutated": install_hook or uninstall_hook,
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"Adopted project '{identity['project_id']}' (host-only, zero repo writes):")
+    print(f"  - canonical_root: {identity['canonical_root']}")
+    print(f"  - stack: {stack}")
+    print(f"  - policy: {policy_path}")
+    if diag["present"]:
+        state = "OK" if diag["ok"] else "WARN/EXCEEDS"
+        if diag["ok"] and diag["warn"]:
+            state = "WARN"
+        print(
+            f"  - AGENTS.md: {state} ({diag['proxy_tokens']}/{diag['warn_limit']} warn, "
+            f"{diag['hard_limit']} hard, abs_max={ABSOLUTE_MAX_TOKENS} proxy tokens; "
+            f"code_blocks={diag['has_code_block']})"
+        )
+        for w in diag["warnings"]:
+            print(f"    * warning: {w}")
+        for e in diag["errors"]:
+            print(f"    * diagnostic: {e}")
+    else:
+        print("  - AGENTS.md: not present")
+    print(f"  - CLAUDE.md: {diag['claude_status']}")
+    print(f"  - pre-commit hook: {hook_status}")
+    return 0
+
+
+def _scaffold_project(
+    target_dir: Path,
+    repo_root: Path,
+    *,
+    install_hook: bool,
+    uninstall_hook: bool,
+    with_envrc: bool,
+    with_agy_rule: bool,
+    force: bool,
+    as_json: bool,
+) -> int:
     templates_dir = repo_root / "templates"
     router_tpl = templates_dir / "AGENTS.router.md"
-
     if not router_tpl.is_file():
-        print(f"Error: router template missing at {router_tpl}", file=sys.stderr)
+        msg = f"Error: router template missing at {router_tpl}"
+        if as_json:
+            print(json.dumps({"ok": False, "mode": "scaffold", "error": msg}, indent=2))
+        else:
+            print(msg, file=sys.stderr)
         return 1
+
+    if target_dir.exists() and not target_dir.is_dir():
+        msg = f"Error: target path is not a directory: {target_dir}"
+        if as_json:
+            print(json.dumps({"ok": False, "mode": "scaffold", "error": msg}, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    identity = resolve_project_identity(target_dir)
+    stack = _detect_stack(target_dir)
+    policy, policy_path = _register_project_in_policy(identity, stack)
 
     agents_md = target_dir / "AGENTS.md"
     agents_status = _copy_if_absent(router_tpl, agents_md, force=force)
-
-    ok, budget_msg = _check_router_budget(repo_root, agents_md)
-    if not ok:
-        print(f"Error: router budget check failed for {agents_md}:\n{budget_msg}", file=sys.stderr)
+    diag = _diagnose_router(target_dir, policy, identity["project_id"])
+    if not diag["ok"]:
+        err_msg = "; ".join(diag["errors"]) or "Router budget validation failed."
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "mode": "scaffold",
+                        "target_dir": str(target_dir),
+                        "project_id": identity["project_id"],
+                        "router_diagnostic": diag,
+                        "error": err_msg,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"Error: router budget check failed for {agents_md}: {err_msg}", file=sys.stderr)
         return 1
 
-    claude_status = _ensure_relative_symlink(target_dir / "CLAUDE.md", "AGENTS.md", force=force)
-    agy_rule_status = _ensure_relative_symlink(
-        target_dir / ".agent" / "rules" / "00-router.md",
-        "../../AGENTS.md",
-        force=force,
-    )
+    for w in diag["warnings"]:
+        print(f"Warning: {w}", file=sys.stderr)
+
+    claude_md = target_dir / "CLAUDE.md"
+    if (
+        not claude_md.is_symlink()
+        and claude_md.is_file()
+        and "@AGENTS.md" in claude_md.read_text(encoding="utf-8", errors="ignore")
+    ):
+        claude_status = "preserved (@AGENTS.md)"
+    else:
+        claude_status = _ensure_relative_symlink(claude_md, "AGENTS.md", force=force)
 
     invariants_tpl = _resolve_template(templates_dir, "INVARIANTS.template.md", "INVARIANTS.md")
     invariants_status = _copy_if_absent(invariants_tpl, target_dir / "INVARIANTS.md", force=force)
 
-    envrc_tpl = _resolve_template(templates_dir, "envrc.template", ".envrc")
-    envrc_status = _copy_if_absent(envrc_tpl, target_dir / ".envrc", force=force)
+    if with_envrc:
+        envrc_tpl = _resolve_template(templates_dir, "envrc.template", ".envrc")
+        envrc_status = _copy_if_absent(envrc_tpl, target_dir / ".envrc", force=force)
+    else:
+        envrc_status = "skipped (opt-in via --with-envrc)"
 
-    hook_status = _install_git_pre_commit(target_dir, force=force)
+    if with_agy_rule:
+        agy_rule_status = _ensure_relative_symlink(
+            target_dir / ".agent" / "rules" / "00-router.md",
+            "../../AGENTS.md",
+            force=force,
+        )
+    else:
+        agy_rule_status = "skipped (opt-in via --with-agy-rule)"
 
-    print(f"Initialized project in {target_dir}:")
-    print(f"  - AGENTS.md: {agents_status} ({budget_msg})")
-    print(f"  - CLAUDE.md -> AGENTS.md: {claude_status}")
-    print(f"  - .agent/rules/00-router.md -> ../../AGENTS.md: {agy_rule_status}")
+    if install_hook:
+        hook_status = _install_git_pre_commit(target_dir, identity["project_id"], force=force)
+    elif uninstall_hook:
+        hook_status = _uninstall_git_pre_commit(target_dir, force=force)
+    else:
+        hook_status = "skipped (opt-in via --install-hook)"
+
+    payload = {
+        "ok": True,
+        "mode": "scaffold",
+        "target_dir": str(target_dir),
+        "project_id": identity["project_id"],
+        "canonical_root": identity["canonical_root"],
+        "checkout_name": identity["checkout_name"],
+        "git_branch": identity["git_branch"],
+        "stack": stack,
+        "policy_path": str(policy_path),
+        "router_diagnostic": diag,
+        "actions": {
+            "AGENTS.md": agents_status,
+            "CLAUDE.md": claude_status,
+            "INVARIANTS.md": invariants_status,
+            ".envrc": envrc_status,
+            ".agent/rules/00-router.md": agy_rule_status,
+            "pre-commit": hook_status,
+        },
+        "hook_status": hook_status,
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"Scaffolded project '{identity['project_id']}' in {target_dir}:")
+    print(
+        f"  - AGENTS.md: {agents_status} "
+        f"({diag['proxy_tokens']}/{diag['warn_limit']} warn, {diag['hard_limit']} hard proxy tokens)"
+    )
+    print(f"  - CLAUDE.md: {claude_status}")
     print(f"  - INVARIANTS.md: {invariants_status}")
     print(f"  - .envrc: {envrc_status}")
+    print(f"  - .agent/rules/00-router.md: {agy_rule_status}")
     print(f"  - pre-commit hook: {hook_status}")
+    print(f"  - policy: {policy_path}")
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="os-init-project",
-        description="Initialize a Tier 2 project with AGENTS.md router, symlinks, invariants, and pre-commit guard.",
+        description="Adopt an existing repository (host-only) or scaffold a standalone Tier 2 project.",
     )
     parser.add_argument(
         "target_dir",
@@ -255,19 +675,118 @@ def main() -> int:
         help="Target project directory (default: current working directory).",
     )
     parser.add_argument(
+        "--adopt",
+        action="store_true",
+        help="Host-only adoption: inspect read-only and register in host policy.toml with 0 repo writes.",
+    )
+    parser.add_argument(
+        "--scaffold",
+        action="store_true",
+        help="Create standalone AGENTS.md, CLAUDE.md, and INVARIANTS.md in target_dir.",
+    )
+    parser.add_argument(
+        "--install-hook",
+        action="store_true",
+        help="Install local staged-blob pre-commit hook (chaining any existing hook as pre-commit.user).",
+    )
+    parser.add_argument(
+        "--uninstall-hook",
+        action="store_true",
+        help="Remove OS pre-commit hook and restore pre-commit.user if present.",
+    )
+    parser.add_argument(
+        "--with-envrc",
+        action="store_true",
+        help="In --scaffold mode, also write ArousOS-guarded .envrc.",
+    )
+    parser.add_argument(
+        "--with-agy-rule",
+        action="store_true",
+        help="In --scaffold mode, also symlink .agent/rules/00-router.md -> ../../AGENTS.md.",
+    )
+    parser.add_argument(
         "--repo-root",
         help="Path to the ArousOS repository root.",
     )
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite existing AGENTS.md, symlinks, INVARIANTS.md, and .envrc.",
+        help="Overwrite existing generated files/symlinks or hook backup.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output.",
     )
     args = parser.parse_args()
 
+    if args.adopt and args.scaffold:
+        print("Error: --adopt and --scaffold are mutually exclusive.", file=sys.stderr)
+        return 1
+    if args.install_hook and args.uninstall_hook:
+        print("Error: --install-hook and --uninstall-hook are mutually exclusive.", file=sys.stderr)
+        return 1
+
     target_dir = Path(args.target_dir).expanduser().resolve()
     repo_root = resolve_repo_root(args.repo_root)
-    return init_project(target_dir=target_dir, repo_root=repo_root, force=args.force)
+
+    if args.uninstall_hook and not args.adopt and not args.scaffold:
+        if not target_dir.exists():
+            msg = f"Error: target directory does not exist: {target_dir}"
+            if args.as_json:
+                print(json.dumps({"ok": False, "mode": "uninstall-hook", "error": msg}, indent=2))
+            else:
+                print(msg, file=sys.stderr)
+            return 1
+        status = _uninstall_git_pre_commit(target_dir, force=args.force)
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "mode": "uninstall-hook",
+                        "target_dir": str(target_dir),
+                        "hook_status": status,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"Pre-commit hook uninstall ({target_dir}): {status}")
+        return 0
+
+    has_existing_router = os.path.lexists(target_dir / "AGENTS.md") or os.path.lexists(
+        target_dir / "CLAUDE.md"
+    )
+    use_adopt = args.adopt or (not args.scaffold and has_existing_router)
+
+    if use_adopt:
+        if args.with_envrc or args.with_agy_rule:
+            print(
+                "Error: --with-envrc and --with-agy-rule require --scaffold (cannot mutate repo in --adopt mode).",
+                file=sys.stderr,
+            )
+            return 1
+        return _adopt_project(
+            target_dir=target_dir,
+            install_hook=args.install_hook,
+            uninstall_hook=args.uninstall_hook,
+            force=args.force,
+            as_json=args.as_json,
+        )
+
+    return _scaffold_project(
+        target_dir=target_dir,
+        repo_root=repo_root,
+        install_hook=args.install_hook,
+        uninstall_hook=args.uninstall_hook,
+        with_envrc=args.with_envrc,
+        with_agy_rule=args.with_agy_rule,
+        force=args.force,
+        as_json=args.as_json,
+    )
 
 
 if __name__ == "__main__":

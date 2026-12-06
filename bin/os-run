@@ -142,6 +142,9 @@ def _safe_record_failure(
             agent_name=agent,
             repo_root=resolve_repo_root(repo_root),
             update_metrics=True,
+            cwd=Path.cwd(),
+            command=cmd_str,
+            exit_code=returncode,
         )
     except BaseException:
         pass
@@ -163,11 +166,14 @@ def main() -> int:
     stderr_tail = bytearray()
     stdout_tail = bytearray()
 
+    child_env = {**os.environ, "OS_RUN_ACTIVE": "1"}
+
     try:
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=child_env,
         )
     except FileNotFoundError:
         msg = f"os-run: command not found: {cmd[0]}\n"

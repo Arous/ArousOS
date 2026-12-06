@@ -20,7 +20,7 @@ import tempfile
 import tomllib
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 _REPO_HINT = Path(__file__).resolve().parent.parent
 if str(_REPO_HINT) not in sys.path:
@@ -29,6 +29,8 @@ if str(_REPO_HINT) not in sys.path:
 from lib.common import (  # noqa: E402
     connect_db,
     git_run,
+    load_policy,
+    redact_sensitive_text,
     resolve_repo_root,
     write_atomic_if_changed,
     write_live_metrics,
@@ -225,10 +227,14 @@ def _load_repo_versions(repo_root: Path) -> tuple[tuple[int, ...] | None, dict[s
 
 
 def _parse_rule_metadata(md_path: Path) -> dict[str, Any]:
-    """Extract rule_id, fingerprint, valid_from, valid_until, delete_cond, and referenced_paths."""
+    """Extract rule frontmatter metadata and referenced_paths."""
     meta: dict[str, Any] = {
         "rule_id": md_path.stem,
         "fingerprint": "",
+        "scope": "",
+        "stack": "",
+        "needs_native_gate": "",
+        "summary": "",
         "valid_from": "",
         "valid_until": "",
         "delete_cond": "",
@@ -264,7 +270,17 @@ def _parse_rule_metadata(md_path: Path) -> dict[str, Any]:
             continue
         key = m.group(1).strip().lower()
         val = m.group(2).strip().strip("\"'")
-        if key in ("rule_id", "fingerprint", "valid_from", "valid_until", "delete_cond"):
+        if key in (
+            "rule_id",
+            "fingerprint",
+            "scope",
+            "stack",
+            "needs_native_gate",
+            "summary",
+            "valid_from",
+            "valid_until",
+            "delete_cond",
+        ):
             meta[key] = val
         elif key == "referenced_paths":
             if not val:
@@ -393,7 +409,7 @@ def _detect_doc_rot(repo_root: Path, conn: sqlite3.Connection) -> list[dict[str,
                 if ref_paths and all(not (repo_root / p).exists() for p in ref_paths):
                     reason = f"referenced_paths missing ({', '.join(ref_paths)})"
 
-            if reason is None and md_path.name != "global-base.md":
+            if reason is None and md_path.name not in ("global-base.md", "index.md"):
                 reason = _evaluate_delete_cond(
                     str(meta.get("delete_cond", "")),
                     repo_root,
@@ -470,6 +486,136 @@ def _make_slug(fingerprint: str, summary: str) -> str:
     if trimmed[0].isdigit():
         trimmed = f"r_{trimmed}"
     return f"{trimmed}_{fp_hash}"
+
+
+def _sanitize_slug_part(raw: str, default: str = "global") -> str:
+    cleaned = re.sub(r"[^a-z0-9._-]+", "-", (raw or "").strip().lower()).strip("-.")
+    return cleaned or default
+
+
+def _yaml_scalar(value: str) -> str:
+    clean = " ".join((value or "").splitlines()).strip()
+    if not clean or any(ch in clean for ch in (":", "#", '"', "'", "{", "}", "[", "]", "`")):
+        return json.dumps(clean, ensure_ascii=False)
+    return clean
+
+
+def _split_trace_paths(trace_paths: str | Sequence[str]) -> list[str]:
+    if isinstance(trace_paths, str):
+        raw_items = re.split(r"[,\n;]+", trace_paths)
+        return [item.strip().strip("\"'") for item in raw_items if item.strip().strip("\"'")]
+    items: list[str] = []
+    for entry in trace_paths:
+        for part in re.split(r"[,\n;]+", str(entry)):
+            cleaned = part.strip().strip("\"'")
+            if cleaned:
+                items.append(cleaned)
+    return items
+
+
+def _infer_candidate_stack(
+    trace_paths: str | Sequence[str],
+    project_id: str,
+    policy: dict[str, Any],
+    *,
+    bad_snippet: str = "",
+    summary: str = "",
+) -> str:
+    """Infer stack ('python', 'nodejs', 'shell', 'markdown', 'other') from traces & host policy."""
+    paths = _split_trace_paths(trace_paths)
+    has_node_trace = False
+    has_py_trace = False
+    has_shell_trace = False
+    has_md_trace = False
+    has_other_trace = False
+
+    for raw_p in paths:
+        # Strip trailing :line or :line:col from stack trace paths.
+        cleaned = re.sub(r":\d+(?::\d+)?$", "", raw_p.strip())
+        name = Path(cleaned).name.lower()
+        suffix = Path(cleaned).suffix.lower()
+        if suffix in (".mjs", ".cjs", ".js", ".jsx", ".ts", ".tsx") or name in (
+            "package.json",
+            "tsconfig.json",
+            "deno.json",
+            "pnpm-lock.yaml",
+            "package-lock.json",
+            "yarn.lock",
+        ):
+            has_node_trace = True
+        elif suffix in (".py", ".pyi") or name in (
+            "pyproject.toml",
+            "setup.py",
+            "setup.cfg",
+            "requirements.txt",
+            "pipfile",
+        ):
+            has_py_trace = True
+        elif suffix in (".sh", ".bash", ".zsh"):
+            has_shell_trace = True
+        elif suffix in (".md", ".mdx"):
+            has_md_trace = True
+        elif suffix or name in ("cargo.toml", "go.mod", "makefile", "dockerfile"):
+            has_other_trace = True
+
+    if has_node_trace:
+        return "nodejs"
+    if has_py_trace:
+        return "python"
+    if has_shell_trace:
+        return "shell"
+    if has_md_trace:
+        return "markdown"
+    if has_other_trace:
+        return "other"
+
+    projects = policy.get("projects", {}) if isinstance(policy, dict) else {}
+    proj_entry = projects.get(project_id, {}) if isinstance(projects, dict) and project_id else {}
+    if not isinstance(proj_entry, dict):
+        proj_entry = {}
+    proj_stack = str(proj_entry.get("stack", "") or "").strip().lower()
+    canonical_root = str(proj_entry.get("canonical_root", "") or "").strip()
+
+    has_node_marker = False
+    has_py_marker = False
+    if canonical_root:
+        try:
+            root_p = Path(canonical_root).expanduser()
+            if root_p.is_dir():
+                has_node_marker = (root_p / "package.json").is_file() or (
+                    root_p / "tsconfig.json"
+                ).is_file()
+                has_py_marker = any(
+                    (root_p / marker).is_file()
+                    for marker in ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")
+                )
+        except OSError:
+            pass
+
+    if has_node_marker and not has_py_marker:
+        return "nodejs"
+    if proj_stack == "nodejs":
+        return "nodejs"
+    if proj_stack == "shell":
+        return "shell"
+    if proj_stack == "markdown":
+        return "markdown"
+    if proj_stack == "python" and not has_node_marker:
+        return "python"
+    if has_py_marker and not has_node_marker:
+        return "python"
+
+    hint_text = f"{summary}\n{bad_snippet}".lower()
+    if re.search(r"\b(?:node|npm|pnpm|yarn|tsx)\b|\.(?:mjs|cjs|jsx?|tsx?)\b|package\.json", hint_text):
+        return "nodejs"
+    if re.search(r"#!/bin/(?:ba|z)?sh|\b(?:bash|sh|shellcheck)\b|\.(?:sh|bash|zsh)\b", hint_text):
+        return "shell"
+    if re.search(r"\b(?:python3?|pytest|mypy|ruff)\b|\.py\b|traceback \(most recent call last\)", hint_text):
+        return "python"
+    if re.search(r"\.mdx?\b|agents\.md|markdown", hint_text):
+        return "markdown"
+
+    return "other"
 
 
 def _extract_ast_rules(bad_snippet: str, summary: str) -> dict[str, Any]:
@@ -564,6 +710,9 @@ def _synthesize_hard_gate_py(
     bad_snippet: str,
     good_snippet: str,
 ) -> str:
+    summary = redact_sensitive_text(summary)
+    bad_snippet = redact_sensitive_text(bad_snippet)
+    good_snippet = redact_sensitive_text(good_snippet)
     criteria = _extract_ast_rules(bad_snippet, summary)
     doc_summary = summary.strip().splitlines()[0][:120] if summary.strip() else rule_id
     bad_example = (bad_snippet or summary).strip()[:400]
@@ -763,9 +912,9 @@ def _try_uvx_autofa(
         {
             "rule_id": rule_id,
             "fingerprint": fingerprint,
-            "summary": summary,
-            "bad": bad_snippet,
-            "good": good_snippet,
+            "summary": redact_sensitive_text(summary),
+            "bad": redact_sensitive_text(bad_snippet),
+            "good": redact_sensitive_text(good_snippet),
         }
     )
     try:
@@ -788,6 +937,68 @@ def _try_uvx_autofa(
     return candidate
 
 
+def _ensure_rule_frontmatter(
+    md_text: str,
+    *,
+    rule_id: str,
+    fingerprint: str,
+    scope: str,
+    stack: str,
+    summary: str,
+    today_str: str,
+    needs_native_gate: bool,
+) -> str:
+    """Guarantee YAML frontmatter carries v2.6 scope/stack/summary metadata."""
+    redacted_text = redact_sensitive_text(md_text).strip()
+    clean_summary = " ".join(redact_sensitive_text(summary).split())[:140] or rule_id
+    lines = redacted_text.splitlines()
+    if lines and lines[0].strip() == "---":
+        end_idx = None
+        for idx in range(1, min(len(lines), 60)):
+            if lines[idx].strip() == "---":
+                end_idx = idx
+                break
+        if end_idx is not None:
+            fm_lines = list(lines[1:end_idx])
+            existing_keys = {
+                line.split(":", 1)[0].strip().lower()
+                for line in fm_lines
+                if ":" in line and not line.lstrip().startswith("#")
+            }
+            additions: list[str] = []
+            if "scope" not in existing_keys:
+                additions.append(f"scope: {scope}")
+            if "stack" not in existing_keys:
+                additions.append(f"stack: {stack}")
+            if needs_native_gate and "needs_native_gate" not in existing_keys:
+                additions.append("needs_native_gate: true")
+            if "summary" not in existing_keys:
+                additions.append(f"summary: {_yaml_scalar(clean_summary)}")
+            if additions:
+                fm_lines.extend(additions)
+            return "\n".join(["---", *fm_lines, "---", *lines[end_idx + 1 :]]) + "\n"
+
+    header = [
+        "---",
+        f"rule_id: {rule_id}",
+        f"fingerprint: {fingerprint}",
+        f"scope: {scope}",
+        f"stack: {stack}",
+    ]
+    if needs_native_gate:
+        header.append("needs_native_gate: true")
+    header.extend(
+        [
+            f"valid_from: {today_str}",
+            "delete_cond: events_cleared",
+            f"summary: {_yaml_scalar(clean_summary)}",
+            "---",
+            "",
+        ]
+    )
+    return "\n".join(header) + redacted_text + "\n"
+
+
 def _try_headless_soft_rule(
     *,
     wt_path: Path,
@@ -797,13 +1008,19 @@ def _try_headless_soft_rule(
     bad_snippet: str,
     good_snippet: str,
     today_str: str,
+    scope: str = "global",
+    stack: str = "other",
+    needs_native_gate: bool = False,
 ) -> str | None:
+    safe_summary = redact_sensitive_text(summary)
+    safe_bad = redact_sensitive_text(bad_snippet)
+    safe_good = redact_sensitive_text(good_snippet)
     chain_raw = os.environ.get("OS_HEADLESS_CHAIN", "claude,codex,omp,pi,agy")
     prompt = (
         "Produce ONLY a concise Markdown engineering rule with YAML frontmatter "
-        f"(rule_id: {rule_id}, fingerprint: {fingerprint}, valid_from: {today_str}, "
-        "delete_cond: events_cleared) and Bad/Good sections for:\n"
-        f"Summary: {summary}\nBad: {bad_snippet}\nGood: {good_snippet}\n"
+        f"(rule_id: {rule_id}, fingerprint: {fingerprint}, scope: {scope}, stack: {stack}, "
+        f"valid_from: {today_str}, delete_cond: events_cleared, summary: ...) and Bad/Good sections for:\n"
+        f"Summary: {safe_summary}\nBad: {safe_bad}\nGood: {safe_good}\n"
     )
     cmd_map: dict[str, list[str]] = {
         "claude": ["claude", "-p", "--no-session-persistence", "--tools", "", prompt],
@@ -847,7 +1064,16 @@ def _try_headless_soft_rule(
             continue
         out = proc.stdout.strip()
         if proc.returncode == 0 and "rule_id:" in out and "delete_cond:" in out:
-            return out + "\n"
+            return _ensure_rule_frontmatter(
+                out,
+                rule_id=rule_id,
+                fingerprint=fingerprint,
+                scope=scope,
+                stack=stack,
+                summary=safe_summary,
+                today_str=today_str,
+                needs_native_gate=needs_native_gate,
+            )
     return None
 
 
@@ -862,30 +1088,162 @@ def _synthesize_soft_rule_md(
     distinct_hits: int,
     agents_involved: str,
     os_involved: str,
+    scope: str = "global",
+    stack: str = "other",
+    needs_native_gate: bool = False,
+    proposal_path: str = "",
 ) -> str:
-    clean_summary = " ".join(summary.strip().split())[:200] or rule_id
-    bad_body = (bad_snippet or clean_summary).strip()
-    good_body = (good_snippet or "Validate and fix root cause before re-running via os-run.").strip()
+    safe_summary = redact_sensitive_text(summary)
+    safe_bad = redact_sensitive_text(bad_snippet)
+    safe_good = redact_sensitive_text(good_snippet)
+    clean_summary = " ".join(safe_summary.strip().split())[:200] or rule_id
+    bad_body = (safe_bad or clean_summary).strip()
+    good_body = (safe_good or "Validate and fix the root cause before re-running project checks.").strip()
+
+    fm_lines = [
+        "---",
+        f"rule_id: {rule_id}",
+        f"fingerprint: {fingerprint}",
+        f"scope: {scope}",
+        f"stack: {stack}",
+    ]
+    if needs_native_gate:
+        fm_lines.append("needs_native_gate: true")
+    fm_lines.extend(
+        [
+            f"valid_from: {today_str}",
+            "delete_cond: events_cleared",
+            f"summary: {_yaml_scalar(clean_summary[:140])}",
+            "---",
+        ]
+    )
+
+    extra_note = f"- **Native Gate Proposal:** `{proposal_path}`\n" if proposal_path else ""
+    return (
+        "\n".join(fm_lines)
+        + "\n\n"
+        + f"# Auto Rule: {clean_summary[:72]}\n\n"
+        + f"- **Fingerprint:** `{fingerprint}`\n"
+        + f"- **Scope:** `{scope}` | **Stack:** `{stack}`\n"
+        + f"- **Observed Across:** {distinct_hits} distinct sessions/branches "
+        + f"({agents_involved or 'unknown'} on {os_involved or 'unknown'})\n"
+        + extra_note
+        + f"- **Guidance:** Avoid repeating `{clean_summary}`.\n\n"
+        + "## Bad\n\n"
+        + "```text\n"
+        + f"{bad_body}\n"
+        + "```\n\n"
+        + "## Good\n\n"
+        + "```text\n"
+        + f"{good_body}\n"
+        + "```\n"
+    )
+
+
+def _synthesize_native_gate_proposal(
+    *,
+    proposal_id: str,
+    rule_id: str,
+    fingerprint: str,
+    project_id: str,
+    scope: str,
+    stack: str,
+    summary: str,
+    bad_snippet: str,
+    good_snippet: str,
+    trace_paths: str,
+    today_str: str,
+    distinct_hits: int,
+    max_severity: str,
+    agents_involved: str,
+    os_involved: str,
+) -> str:
+    safe_summary = " ".join(redact_sensitive_text(summary).strip().split())[:200] or rule_id
+    safe_bad = redact_sensitive_text(bad_snippet).strip() or safe_summary
+    safe_good = redact_sensitive_text(good_snippet).strip() or "Assert clean exit and invariant compliance."
+    safe_traces = redact_sensitive_text(trace_paths).strip() or "(none recorded)"
+    slug_part = _sanitize_slug_part(rule_id.removeprefix("auto-"), default="regression")
+    target_pid = project_id or "global"
+
+    if stack == "nodejs":
+        insertion_hint = f"`test/{slug_part}.test.mjs` (or existing `scripts/check-*.mjs`)"
+        contract_lang = "javascript"
+        contract_code = (
+            'import test from "node:test";\n'
+            'import assert from "node:assert/strict";\n\n'
+            f'test("{rule_id}: prevent regression ({safe_summary[:60].replace(chr(34), chr(39))})", async () => {{\n'
+            f"  // Redacted failure signature: {safe_summary[:100]}\n"
+            "  // Replace with concrete target-repo module import or command check:\n"
+            "  const observedOk = true;\n"
+            '  assert.equal(observedOk, true, "Expected invariant to hold without triggering failure pattern");\n'
+            "});"
+        )
+    elif stack == "shell":
+        insertion_hint = f"`tests/test_{slug_part.replace('-', '_')}.sh` or CI gate step"
+        contract_lang = "sh"
+        contract_code = (
+            "#!/bin/sh\n"
+            "set -eu\n"
+            f"# Regression guard for {rule_id} ({fingerprint})\n"
+            f"# Summary: {safe_summary[:100]}\n"
+            "# Assert bad pattern is absent or check script exits 0 cleanly.\n"
+            "exit 0"
+        )
+    elif stack == "markdown":
+        insertion_hint = "Repository docs/lint check script or CI Markdown verification step"
+        contract_lang = "text"
+        contract_code = (
+            f"Rule: {rule_id} ({fingerprint})\n"
+            f"Assert Markdown artifact satisfies: {safe_summary[:120]}\n"
+            f"Forbidden pattern sample: {safe_bad[:200]}"
+        )
+    else:
+        insertion_hint = f"Target repository native test suite (`{target_pid}`)"
+        contract_lang = "text"
+        contract_code = (
+            f"Rule: {rule_id} ({fingerprint})\n"
+            f"Regression contract: verify fix for `{safe_summary[:120]}`\n"
+            f"Good behavior: {safe_good[:200]}"
+        )
+
     return (
         "---\n"
-        f"rule_id: {rule_id}\n"
+        f"proposal_id: {proposal_id}\n"
+        f"project_id: {target_pid}\n"
+        f"scope: {scope}\n"
+        f"stack: {stack}\n"
         f"fingerprint: {fingerprint}\n"
+        f"rule_id: {rule_id}\n"
+        "needs_native_gate: true\n"
         f"valid_from: {today_str}\n"
-        "delete_cond: events_cleared\n"
+        "status: proposed\n"
+        f"summary: {_yaml_scalar(safe_summary[:140])}\n"
         "---\n\n"
-        f"# Auto Rule: {clean_summary[:72]}\n\n"
-        f"- **Fingerprint:** `{fingerprint}`\n"
-        f"- **Observed Across:** {distinct_hits} distinct sessions/branches "
-        f"({agents_involved or 'unknown'} on {os_involved or 'unknown'})\n"
-        f"- **Guidance:** Avoid repeating `{clean_summary}`.\n\n"
-        "## Bad\n\n"
+        f"# Native Gate Proposal: {safe_summary[:72]}\n\n"
+        "## Redacted Evidence Summary\n\n"
+        f"- **Project / Scope:** `{target_pid}` (`{scope}`)\n"
+        f"- **Stack:** `{stack}` | **Severity:** `{max_severity}` | **Distinct Hits:** {distinct_hits}\n"
+        f"- **Agents / OS:** {agents_involved or 'unknown'} on {os_involved or 'unknown'}\n"
+        f"- **Trace Paths:** `{safe_traces}`\n"
+        f"- **Paired Soft Rule:** `global/rules/{rule_id}.md`\n\n"
+        "### Observed Failure (Redacted)\n\n"
         "```text\n"
-        f"{bad_body}\n"
+        f"{safe_bad}\n"
         "```\n\n"
-        "## Good\n\n"
+        "### Expected Fix (Redacted)\n\n"
         "```text\n"
-        f"{good_body}\n"
-        "```\n"
+        f"{safe_good}\n"
+        "```\n\n"
+        "## Target Insertion Point\n\n"
+        f"- Suggested target location: {insertion_hint}\n\n"
+        "## Native Gate / Test Contract\n\n"
+        f"```{contract_lang}\n"
+        f"{contract_code}\n"
+        "```\n\n"
+        "## PR Porting Checklist\n\n"
+        f"- [ ] Port native regression assertion into `{target_pid}` via standard PR.\n"
+        "- [ ] Confirm target repo runs cleanly without ArousOS installed.\n"
+        "- [ ] Update `status: ported` (or remove this proposal) once merged upstream.\n"
     )
 
 
@@ -906,9 +1264,12 @@ def _ssotize_anti_patterns(
     if fingerprint in existing or rule_id in existing:
         return
 
-    clean_summary = " ".join(summary.strip().split())[:200] or rule_id
-    bad_body = (bad_snippet or clean_summary).strip()
-    good_body = (good_snippet or "Verify root cause and pass os-run cleanly.").strip()
+    safe_summary = redact_sensitive_text(summary)
+    safe_bad = redact_sensitive_text(bad_snippet)
+    safe_good = redact_sensitive_text(good_snippet)
+    clean_summary = " ".join(safe_summary.strip().split())[:200] or rule_id
+    bad_body = (safe_bad or clean_summary).strip()
+    good_body = (safe_good or "Verify root cause and pass project verification cleanly.").strip()
     entry = (
         f"\n## {rule_id} (`{fingerprint}`)\n\n"
         f"- **Summary:** {clean_summary}\n\n"
@@ -975,13 +1336,61 @@ def _filter_actionable_candidates(
     repo_root: Path,
     conn: sqlite3.Connection,
     raw_candidates: list[sqlite3.Row],
+    policy: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    resolved_policy = policy if policy is not None else load_policy()
     actionable: list[dict[str, Any]] = []
     for row in raw_candidates:
+        row_keys = set(row.keys())
         fp = str(row["fingerprint"])
         max_sev = str(row["max_severity"])
         distinct_hits = int(row["distinct_hits"])
+        project_spread = int(row["project_spread"] or 0)
+        raw_project_ids = str(row["project_ids"] or "") if "project_ids" in row_keys else ""
+        raw_trace_paths = str(row["trace_paths"] or "") if "trace_paths" in row_keys else ""
         target_tier = "hard_gate" if (distinct_hits >= 3 or max_sev == "invariant") else "soft_rule"
+
+        sample = conn.execute(
+            """
+            SELECT error_summary, bad_snippet, good_snippet, project_name, project_id, trace_path
+            FROM events
+            WHERE fingerprint = ? AND curation_state = 'open'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (fp,),
+        ).fetchone()
+
+        pid_list = [p.strip() for p in raw_project_ids.split(",") if p.strip()]
+        sample_pid = str((sample["project_id"] if sample else "") or "").strip()
+        sample_pname = str((sample["project_name"] if sample else "") or "").strip()
+        primary_pid = pid_list[0] if pid_list else sample_pid
+
+        if project_spread >= 2 or not primary_pid:
+            scope = "global"
+            target_project_id = ""
+        else:
+            target_project_id = primary_pid
+            scope = f"project:{target_project_id}"
+
+        raw_summary = str((sample["error_summary"] if sample else row["sample_summary"]) or "")
+        raw_bad = str((sample["bad_snippet"] if sample else "") or "")
+        raw_good = str((sample["good_snippet"] if sample else "") or "")
+        sample_trace = str((sample["trace_path"] if sample else "") or "").strip()
+
+        combined_traces = raw_trace_paths or sample_trace
+        summary = redact_sensitive_text(raw_summary)
+        bad_snippet = redact_sensitive_text(raw_bad)
+        good_snippet = redact_sensitive_text(raw_good)
+        trace_paths = redact_sensitive_text(combined_traces)
+
+        stack = _infer_candidate_stack(
+            trace_paths,
+            target_project_id,
+            resolved_policy,
+            bad_snippet=bad_snippet,
+            summary=summary,
+        )
 
         existing_rows = conn.execute(
             "SELECT rule_id, tier_type, target_file FROM rule_registry WHERE fingerprint = ?",
@@ -995,34 +1404,40 @@ def _filter_actionable_candidates(
             if erow["tier_type"] == "hard_gate":
                 already_covered = True
                 break
-            if erow["tier_type"] == "soft_rule" and target_tier == "soft_rule":
-                already_covered = True
-                break
+            if erow["tier_type"] == "soft_rule":
+                if target_tier == "soft_rule":
+                    already_covered = True
+                    break
+                if stack != "python":
+                    meta = _parse_rule_metadata(tfile)
+                    proposals_dir = repo_root / "gates" / "proposals"
+                    slug_hyphen = _make_slug(fp, summary).replace("_", "-")
+                    has_proposal = proposals_dir.is_dir() and any(
+                        proposals_dir.glob(f"*-{slug_hyphen}.md")
+                    )
+                    if str(meta.get("needs_native_gate", "")).lower() == "true" or has_proposal:
+                        already_covered = True
+                        break
         if already_covered:
             continue
 
-        sample = conn.execute(
-            """
-            SELECT error_summary, bad_snippet, good_snippet, project_name
-            FROM events
-            WHERE fingerprint = ? AND curation_state = 'open'
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-            (fp,),
-        ).fetchone()
         actionable.append(
             {
                 "fingerprint": fp,
                 "max_severity": max_sev,
                 "distinct_hits": distinct_hits,
+                "project_spread": project_spread,
+                "project_id": target_project_id,
+                "scope": scope,
+                "stack": stack,
+                "trace_paths": trace_paths,
                 "target_tier": target_tier,
                 "agents_involved": str(row["agents_involved"] or ""),
                 "os_involved": str(row["os_involved"] or ""),
-                "summary": str((sample["error_summary"] if sample else row["sample_summary"]) or ""),
-                "bad_snippet": str((sample["bad_snippet"] if sample else "") or ""),
-                "good_snippet": str((sample["good_snippet"] if sample else "") or ""),
-                "project_name": str((sample["project_name"] if sample else "") or ""),
+                "summary": summary,
+                "bad_snippet": bad_snippet,
+                "good_snippet": good_snippet,
+                "project_name": sample_pname or target_project_id,
             }
         )
     return actionable
@@ -1055,10 +1470,11 @@ def run_curate(repo_root: Path, dry_run: bool, offline: bool) -> int:
             conn.commit()
             write_live_metrics(repo_root=repo_root)
 
+        policy = load_policy()
         doc_rot_items = _detect_doc_rot(repo_root, conn)
         raw_candidates = conn.execute(
             """
-            SELECT fingerprint, max_severity, distinct_hits, project_spread,
+            SELECT fingerprint, max_severity, distinct_hits, project_spread, project_ids,
                    agents_involved, os_involved, sample_summary, trace_paths, last_seen_at
             FROM v_promotion_candidates
             ORDER BY CASE WHEN max_severity = 'invariant' THEN 0 ELSE 1 END,
@@ -1066,7 +1482,7 @@ def run_curate(repo_root: Path, dry_run: bool, offline: bool) -> int:
                      last_seen_at DESC
             """
         ).fetchall()
-        candidates = _filter_actionable_candidates(repo_root, conn, raw_candidates)
+        candidates = _filter_actionable_candidates(repo_root, conn, raw_candidates, policy=policy)
 
         if not candidates and not doc_rot_items:
             print(
@@ -1082,8 +1498,8 @@ def run_curate(repo_root: Path, dry_run: bool, offline: bool) -> int:
             )
             for cand in candidates:
                 print(
-                    f"  [candidate:{cand['target_tier']}] {cand['fingerprint']} "
-                    f"(hits={cand['distinct_hits']}, sev={cand['max_severity']}): "
+                    f"  [candidate:{cand['target_tier']}:{cand['stack']}:{cand['scope']}] "
+                    f"{cand['fingerprint']} (hits={cand['distinct_hits']}, sev={cand['max_severity']}): "
                     f"{cand['summary'][:80]}"
                 )
             for rot in doc_rot_items:
@@ -1133,8 +1549,11 @@ def run_curate(repo_root: Path, dry_run: bool, offline: bool) -> int:
                 fp = cand["fingerprint"]
                 slug_under = _make_slug(fp, cand["summary"])
                 slug_hyphen = slug_under.replace("_", "-")
+                cand_stack = cand["stack"]
+                cand_scope = cand["scope"]
+                cand_pid = cand["project_id"]
 
-                if cand["target_tier"] == "hard_gate":
+                if cand["target_tier"] == "hard_gate" and cand_stack == "python":
                     rule_id = f"auto_{slug_under}"
                     rel_target = f"gates/detectors/{rule_id}.py"
                     abs_target = wt_path / rel_target
@@ -1157,6 +1576,8 @@ def run_curate(repo_root: Path, dry_run: bool, offline: bool) -> int:
                             bad_snippet=cand["bad_snippet"],
                             good_snippet=cand["good_snippet"],
                         )
+                    if not _validate_ast_only_detector(py_code):
+                        raise RuntimeError(f"Generated Python detector failed AST validation: {rule_id}")
                     write_atomic_if_changed(abs_target, py_code)
                     os.chmod(abs_target, 0o755)
 
@@ -1183,6 +1604,8 @@ def run_curate(repo_root: Path, dry_run: bool, offline: bool) -> int:
                             "target_file": rel_target,
                             "fingerprint": fp,
                             "project_path": cand["project_name"],
+                            "project_id": cand_pid,
+                            "scope": cand_scope,
                             "valid_from": today_str,
                             "valid_until": "",
                             "delete_cond": "manual_review",
@@ -1192,9 +1615,38 @@ def run_curate(repo_root: Path, dry_run: bool, offline: bool) -> int:
                     staged_fingerprints.append(fp)
 
                 else:
+                    needs_native_gate = cand["target_tier"] == "hard_gate" and cand_stack != "python"
                     rule_id = f"auto-{slug_hyphen}"
                     rel_target = f"global/rules/{rule_id}.md"
                     abs_target = wt_path / rel_target
+
+                    proposal_rel = ""
+                    if needs_native_gate:
+                        prop_prefix = (
+                            _sanitize_slug_part(cand_pid, default="global")
+                            if (cand["project_spread"] < 2 and cand_pid)
+                            else "global"
+                        )
+                        proposal_id = f"{prop_prefix}-{slug_hyphen}"
+                        proposal_rel = f"gates/proposals/{proposal_id}.md"
+                        proposal_text = _synthesize_native_gate_proposal(
+                            proposal_id=proposal_id,
+                            rule_id=rule_id,
+                            fingerprint=fp,
+                            project_id=cand_pid,
+                            scope=cand_scope,
+                            stack=cand_stack,
+                            summary=cand["summary"],
+                            bad_snippet=cand["bad_snippet"],
+                            good_snippet=cand["good_snippet"],
+                            trace_paths=cand["trace_paths"],
+                            today_str=today_str,
+                            distinct_hits=cand["distinct_hits"],
+                            max_severity=cand["max_severity"],
+                            agents_involved=cand["agents_involved"],
+                            os_involved=cand["os_involved"],
+                        )
+                        write_atomic_if_changed(wt_path / proposal_rel, proposal_text)
 
                     md_text = None
                     if not offline:
@@ -1206,6 +1658,9 @@ def run_curate(repo_root: Path, dry_run: bool, offline: bool) -> int:
                             bad_snippet=cand["bad_snippet"],
                             good_snippet=cand["good_snippet"],
                             today_str=today_str,
+                            scope=cand_scope,
+                            stack=cand_stack,
+                            needs_native_gate=needs_native_gate,
                         )
                     if md_text is None:
                         md_text = _synthesize_soft_rule_md(
@@ -1218,6 +1673,10 @@ def run_curate(repo_root: Path, dry_run: bool, offline: bool) -> int:
                             distinct_hits=cand["distinct_hits"],
                             agents_involved=cand["agents_involved"],
                             os_involved=cand["os_involved"],
+                            scope=cand_scope,
+                            stack=cand_stack,
+                            needs_native_gate=needs_native_gate,
+                            proposal_path=proposal_rel,
                         )
                     write_atomic_if_changed(abs_target, md_text)
 
@@ -1229,19 +1688,22 @@ def run_curate(repo_root: Path, dry_run: bool, offline: bool) -> int:
                         bad_snippet=cand["bad_snippet"],
                         good_snippet=cand["good_snippet"],
                     )
-                    registry_upserts.append(
-                        {
-                            "rule_id": rule_id,
-                            "tier_type": "soft_rule",
-                            "target_file": rel_target,
-                            "fingerprint": fp,
-                            "project_path": cand["project_name"],
-                            "valid_from": today_str,
-                            "valid_until": "",
-                            "delete_cond": "events_cleared",
-                            "pr_branch": branch,
-                        }
-                    )
+                    upsert_entry: dict[str, str] = {
+                        "rule_id": rule_id,
+                        "tier_type": "soft_rule",
+                        "target_file": rel_target,
+                        "fingerprint": fp,
+                        "project_path": cand["project_name"],
+                        "project_id": cand_pid,
+                        "scope": cand_scope,
+                        "valid_from": today_str,
+                        "valid_until": "",
+                        "delete_cond": "events_cleared",
+                        "pr_branch": branch,
+                    }
+                    if proposal_rel:
+                        upsert_entry["proposal_file"] = proposal_rel
+                    registry_upserts.append(upsert_entry)
                     staged_fingerprints.append(fp)
 
             for rot in doc_rot_items:

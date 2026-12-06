@@ -19,11 +19,20 @@ if str(_REPO_HINT) not in sys.path:
 
 from lib.common import (  # noqa: E402
     connect_db,
+    estimate_tokens,
     get_db_path,
     git_run,
+    redact_sensitive_text,
     resolve_repo_root,
+    write_atomic_if_changed,
     write_live_metrics,
 )
+
+INDEX_START = "<!-- AUTO-RULES-INDEX:START -->"
+INDEX_END = "<!-- AUTO-RULES-INDEX:END -->"
+INDEX_REL = Path("global/rules/index.md")
+MAX_INDEX_ENTRIES = 25
+MAX_INDEX_TOKENS = 350
 
 
 def _list_curate_branches(repo_root: Path) -> list[dict[str, str]]:
@@ -149,15 +158,23 @@ def _cmd_status(repo_root: Path, as_json: bool) -> int:
             cand_row = conn.execute("SELECT COUNT(*) AS cnt FROM v_promotion_candidates").fetchone()
             if cand_row is not None:
                 candidates_90d = int(cand_row["cnt"])
+            cols = {
+                str(c["name"])
+                for c in conn.execute("PRAGMA table_info(rule_registry)").fetchall()
+            }
+            extra_cols = ", project_id, scope" if {"project_id", "scope"}.issubset(cols) else ""
             for r in conn.execute(
-                """
+                f"""
                 SELECT rule_id, tier_type, target_file, fingerprint,
-                       valid_from, valid_until, delete_cond, pr_branch
+                       valid_from, valid_until, delete_cond, pr_branch{extra_cols}
                 FROM rule_registry
                 ORDER BY valid_from DESC, rule_id ASC
                 """
             ).fetchall():
-                rules.append(dict(r))
+                item = dict(r)
+                item.setdefault("project_id", "")
+                item.setdefault("scope", "global")
+                rules.append(item)
         except sqlite3.Error as exc:
             print(f"Warning: failed reading DB ({exc})", file=sys.stderr)
         finally:
@@ -202,7 +219,8 @@ def _cmd_status(repo_root: Path, as_json: bool) -> int:
     else:
         for r in rules:
             branch_info = f" pr={r['pr_branch']}" if r["pr_branch"] else ""
-            print(f"  - {r['rule_id']} ({r['tier_type']}): {r['target_file']}{branch_info}")
+            scope_info = f" scope={r['scope']}" if r.get("scope") else ""
+            print(f"  - {r['rule_id']} ({r['tier_type']}{scope_info}): {r['target_file']}{branch_info}")
 
     return 0
 
@@ -274,6 +292,163 @@ def _update_staged_events_explicit(
     return cur.rowcount
 
 
+def _clean_table_cell(text: str, max_len: int) -> str:
+    cleaned = redact_sensitive_text(text or "")
+    cleaned = cleaned.replace("```", "").replace("~~~", "").replace("|", "/")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    if max_len <= 1:
+        return cleaned[:max_len]
+    return cleaned[: max_len - 1].rstrip() + "…"
+
+
+def _parse_auto_rule_entry(md_path: Path) -> dict[str, str]:
+    text = md_path.read_text(encoding="utf-8", errors="ignore")
+    lines = text.splitlines()
+    meta: dict[str, str] = {}
+    body_lines = lines
+
+    if lines and lines[0].strip() == "---":
+        for idx in range(1, min(len(lines), 60)):
+            if lines[idx].strip() == "---":
+                for raw in lines[1:idx]:
+                    s = raw.strip()
+                    if not s or s.startswith("#") or ":" not in s:
+                        continue
+                    k, v = s.split(":", 1)
+                    key = k.strip().lower()
+                    val = v.strip()
+                    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+                        if val[0] == '"':
+                            try:
+                                val = str(json.loads(val))
+                            except json.JSONDecodeError:
+                                val = val[1:-1]
+                        else:
+                            val = val[1:-1]
+                    meta[key] = val
+                body_lines = lines[idx + 1 :]
+                break
+
+    summary = meta.get("summary", "").strip()
+    if not summary:
+        for line in body_lines:
+            s = line.strip()
+            if s.startswith("#"):
+                heading = s.lstrip("#").strip()
+                heading = re.sub(r"^Auto Rule:\s*", "", heading, flags=re.IGNORECASE)
+                if heading:
+                    summary = heading
+                    break
+            elif s.lower().startswith("- **guidance:**"):
+                summary = s.split(":", 1)[1].strip(" `")
+                break
+
+    rule_id = _clean_table_cell(meta.get("rule_id") or md_path.stem, 48) or md_path.stem
+    scope = _clean_table_cell(meta.get("scope") or "global", 36) or "global"
+    stack = _clean_table_cell(meta.get("stack") or "general", 16) or "general"
+    return {
+        "rule_id": rule_id,
+        "scope": scope,
+        "stack": stack,
+        "summary": summary or rule_id,
+        "relpath": f"global/rules/{md_path.name}",
+    }
+
+
+def _default_index_scaffold(repo_root: Path) -> tuple[str, str]:
+    baseline_row = ""
+    if (repo_root / "global" / "rules" / "python-core.md").is_file():
+        baseline_row = (
+            "| python-core | global | python | Stdlib CLI, SQLite WAL, atomic writes, hooks | "
+            "global/rules/python-core.md |\n"
+        )
+    prefix = (
+        "---\n"
+        "rule_id: rules-index\n"
+        "valid_from: 2026-12-06\n"
+        "delete_cond: never\n"
+        "summary: Compact on-demand index of shared baseline and promoted auto rules.\n"
+        "---\n\n"
+        "# Rules Index\n\n"
+        "Read matching rules on demand before editing in a matching stack or project "
+        "(<= 25 entries, <= 350 proxy tokens).\n\n"
+    )
+    if baseline_row:
+        prefix += (
+            "## Baseline Rules\n\n"
+            "| Rule ID | Scope | Stack | Trigger | Path |\n"
+            "| :--- | :--- | :--- | :--- | :--- |\n"
+            f"{baseline_row}\n"
+        )
+    prefix += f"## Promoted Rules\n\n{INDEX_START}"
+    suffix = f"{INDEX_END}\n"
+    return (prefix, suffix)
+
+
+def _render_index_table(entries: list[dict[str, str]], trigger_len: int) -> str:
+    rows = [
+        "| Rule ID | Scope | Stack | Trigger | Path |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+    ]
+    if not entries:
+        rows.append("| — | — | — | No promoted auto rules yet | — |")
+    else:
+        for item in entries:
+            trigger = _clean_table_cell(item["summary"], trigger_len)
+            rows.append(
+                f"| {item['rule_id']} | {item['scope']} | {item['stack']} | "
+                f"{trigger} | {item['relpath']} |"
+            )
+    return "\n".join(rows)
+
+
+def _regenerate_rules_index(repo_root: Path) -> bool:
+    """Deterministically rebuild global/rules/index.md from active global/rules/auto-*.md."""
+    rules_dir = repo_root / "global" / "rules"
+    entries: list[dict[str, str]] = []
+    if rules_dir.is_dir():
+        for md_path in sorted(rules_dir.glob("auto-*.md")):
+            if md_path.is_file():
+                entries.append(_parse_auto_rule_entry(md_path))
+
+    entries.sort(
+        key=lambda e: (0 if e["scope"] == "global" else 1, e["scope"], e["stack"], e["rule_id"], e["relpath"])
+    )
+    selected = entries[:MAX_INDEX_ENTRIES]
+
+    index_path = repo_root / INDEX_REL
+    if index_path.is_file():
+        existing = index_path.read_text(encoding="utf-8", errors="replace")
+        start_idx = existing.find(INDEX_START)
+        end_idx = existing.find(INDEX_END)
+        if start_idx != -1 and end_idx != -1 and start_idx < end_idx:
+            prefix = existing[: start_idx + len(INDEX_START)]
+            suffix = existing[end_idx:]
+        else:
+            prefix, suffix = _default_index_scaffold(repo_root)
+    else:
+        prefix, suffix = _default_index_scaffold(repo_root)
+
+    def _assemble(items: list[dict[str, str]], trig_len: int) -> str:
+        table = _render_index_table(items, trig_len)
+        doc = f"{prefix}\n{table}\n{suffix}"
+        return doc if doc.endswith("\n") else doc + "\n"
+
+    rendered = _assemble(selected, 48)
+    for trig_len in (48, 36, 24, 14):
+        rendered = _assemble(selected, trig_len)
+        if estimate_tokens(rendered) <= MAX_INDEX_TOKENS:
+            break
+
+    while selected and estimate_tokens(rendered) > MAX_INDEX_TOKENS:
+        selected = selected[:-1]
+        rendered = _assemble(selected, 14)
+
+    return write_atomic_if_changed(index_path, rendered)
+
+
 def _apply_registry_changes(conn: sqlite3.Connection, proposal: dict[str, Any], branch: str) -> None:
     for del_id in proposal.get("registry_deletes", []):
         if str(del_id).strip():
@@ -282,17 +457,21 @@ def _apply_registry_changes(conn: sqlite3.Connection, proposal: dict[str, Any], 
     for row in proposal.get("registry_upserts", []):
         if not isinstance(row, dict) or not row.get("rule_id"):
             continue
+        pid = str(row.get("project_id", "") or "").strip()
+        scope = str(row.get("scope", "") or "").strip() or (f"project:{pid}" if pid else "global")
         conn.execute(
             """
             INSERT INTO rule_registry (
                 rule_id, tier_type, target_file, fingerprint, project_path,
-                valid_from, valid_until, delete_cond, pr_branch
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                project_id, scope, valid_from, valid_until, delete_cond, pr_branch
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(rule_id) DO UPDATE SET
                 tier_type = excluded.tier_type,
                 target_file = excluded.target_file,
                 fingerprint = excluded.fingerprint,
                 project_path = excluded.project_path,
+                project_id = excluded.project_id,
+                scope = excluded.scope,
                 valid_from = excluded.valid_from,
                 valid_until = excluded.valid_until,
                 delete_cond = excluded.delete_cond,
@@ -304,6 +483,8 @@ def _apply_registry_changes(conn: sqlite3.Connection, proposal: dict[str, Any], 
                 str(row.get("target_file", "")),
                 str(row.get("fingerprint", "")),
                 str(row.get("project_path", "")),
+                pid,
+                scope,
                 str(row.get("valid_from", "")),
                 str(row.get("valid_until", "")),
                 str(row.get("delete_cond", "")),
@@ -356,16 +537,17 @@ def _cmd_apply(repo_root: Path, branch: str, keep_branch: bool) -> int:
 
     name_set = git_run(repo_root, ["config", "user.name"]).stdout.strip()
     email_set = git_run(repo_root, ["config", "user.email"]).stdout.strip()
-    merge_cmd = ["git", "-C", str(repo_root)]
+    git_identity_args: list[str] = ["git", "-C", str(repo_root)]
     if not name_set:
-        merge_cmd.extend(["-c", "user.name=ArousOS Reviewer"])
+        git_identity_args.extend(["-c", "user.name=ArousOS Reviewer"])
     if not email_set:
-        merge_cmd.extend(["-c", "user.email=review@arousos.local"])
-    merge_cmd.extend(["merge", "--no-ff", "--no-edit", branch])
+        git_identity_args.extend(["-c", "user.email=review@arousos.local"])
 
+    merge_cmd = [*git_identity_args, "merge", "--no-ff", "--no-commit", branch]
     merge_proc = subprocess.run(merge_cmd, capture_output=True, text=True, check=False)
     if merge_proc.returncode != 0:
         git_run(repo_root, ["merge", "--abort"])
+        git_run(repo_root, ["reset", "--hard", orig_head])
         print(
             f"Error: merge failed for '{branch}': "
             f"{merge_proc.stderr.strip() or merge_proc.stdout.strip()}",
@@ -373,7 +555,44 @@ def _cmd_apply(repo_root: Path, branch: str, keep_branch: bool) -> int:
         )
         return 1
 
+    _regenerate_rules_index(repo_root)
+    index_abs = repo_root / INDEX_REL
+    if index_abs.is_file():
+        add_res = git_run(repo_root, ["add", "--", INDEX_REL.as_posix()])
+        if add_res.returncode != 0:
+            git_run(repo_root, ["reset", "--hard", orig_head])
+            print(f"Error: failed staging {INDEX_REL}: {add_res.stderr.strip()}", file=sys.stderr)
+            return 1
+
     render_cli = repo_root / "bin" / "os-render-docs"
+    if render_cli.is_file():
+        stage_proc = subprocess.run(
+            [sys.executable, str(render_cli), "--repo-root", str(repo_root), "--stage"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if stage_proc.returncode != 0:
+            git_run(repo_root, ["reset", "--hard", orig_head])
+            print(
+                "Error: os-render-docs --stage failed during apply; rolled back merge:\n"
+                f"{(stage_proc.stdout + stage_proc.stderr).strip()}",
+                file=sys.stderr,
+            )
+            return stage_proc.returncode
+
+    commit_cmd = [*git_identity_args, "commit", "--no-edit", "--no-verify"]
+    commit_proc = subprocess.run(commit_cmd, capture_output=True, text=True, check=False)
+    if commit_proc.returncode != 0:
+        git_run(repo_root, ["reset", "--hard", orig_head])
+        print(
+            f"Error: merge commit failed for '{branch}'; rolled back:\n"
+            f"{(commit_proc.stderr or commit_proc.stdout).strip()}",
+            file=sys.stderr,
+        )
+        return 1
+
     if render_cli.is_file():
         check_proc = subprocess.run(
             [sys.executable, str(render_cli), "--repo-root", str(repo_root), "--check"],
