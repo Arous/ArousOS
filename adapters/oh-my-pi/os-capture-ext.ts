@@ -12,6 +12,8 @@
  *   headless print mode where `ctx?.hasUI === false`) without calling any UI methods.
  * - Strictly FAIL-OPEN: detached `os-capture --hook --agent oh-my-pi` spawn with
  *   `child.unref()` and full error swallowing so agent execution never blocks or throws.
+ * - Skips spawning immediately when `OS_RUN_ACTIVE === "1"` (prevents wrapper+hook
+ *   double-logging) or `ORCA_BOT_DAEMON === "1"` (excludes autonomous daemon traffic).
  */
 
 import { spawn } from "node:child_process";
@@ -85,6 +87,33 @@ function isToolFailure(event: any): { failed: boolean; exitCode: number | null }
   return { failed: false, exitCode };
 }
 
+function extractCommand(event: any): string {
+  const raw =
+    event?.input?.command ??
+    event?.toolInput?.command ??
+    event?.tool_input?.command ??
+    event?.args?.command ??
+    event?.command ??
+    "";
+  return typeof raw === "string" ? raw : "";
+}
+
+function extractCwd(event: any, ctx: any): string {
+  const candidates = [
+    ctx?.cwd,
+    event?.cwd,
+    event?.input?.cwd,
+    event?.toolInput?.cwd,
+    event?.tool_input?.cwd,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return process.cwd();
+}
+
 function extractTextPreview(event: any): string {
   try {
     const content = event?.content ?? event?.result?.content ?? event?.output;
@@ -133,6 +162,12 @@ export default function osCaptureExtension(pi: any): void {
   const handleToolEvent = (hookEvent: "tool_result" | "tool_execution_end") => {
     return async (event: any, ctx?: any): Promise<void> => {
       try {
+        if (
+          process.env.OS_RUN_ACTIVE === "1" ||
+          process.env.ORCA_BOT_DAEMON === "1"
+        ) {
+          return;
+        }
         if (!event || typeof event !== "object") {
           return;
         }
@@ -152,10 +187,10 @@ export default function osCaptureExtension(pi: any): void {
           return;
         }
 
-        const cwd =
-          typeof ctx?.cwd === "string" && ctx.cwd
-            ? ctx.cwd
-            : process.cwd();
+        const cwd = extractCwd(event, ctx);
+        const command = extractCommand(event);
+        const inputObj =
+          event.input ?? event.toolInput ?? event.tool_input ?? event.args ?? undefined;
 
         let sessionId: string | undefined = process.env.OMP_SESSION_ID || process.env.OS_SESSION_ID;
         if (!sessionId) {
@@ -177,7 +212,8 @@ export default function osCaptureExtension(pi: any): void {
           sessionId,
           toolCallId: callId || undefined,
           toolName: event.toolName ?? event.tool_name ?? event.name ?? "unknown",
-          input: event.input ?? event.args ?? event.tool_input ?? undefined,
+          command,
+          input: inputObj,
           isError: true,
           exitCode,
           details: {

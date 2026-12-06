@@ -1,4 +1,4 @@
-"""Repository scanner and deterministic doc/SVG/dashboard renderer for ArousOS v2.5.
+"""Repository scanner and deterministic doc/SVG/dashboard renderer for ArousOS v2.6.
 
 100% Python 3.11+ standard library only. Produces deterministic, zero-external-URL
 SVG 1.1 blueprints, a self-contained HTML5 interactive dashboard, and README.md.
@@ -23,7 +23,12 @@ from lib.common import (
 )
 
 REPO_DISPLAY_ROOT = "~/my-engineering-os"
-OS_VERSION = "2.5"
+OS_VERSION = "2.6"
+
+DEFAULT_ROUTER_WARN_LIMIT = 500
+DEFAULT_ROUTER_HARD_LIMIT = 800
+DEFAULT_ROUTER_ABSOLUTE_MAX = 1200
+DEFAULT_TOKEN_ESTIMATOR = "stdlib-bpe-proxy-v2"
 
 SANS_FONT = "Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
 MONO_FONT = "JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, monospace"
@@ -43,6 +48,7 @@ _CANONICAL_TOP_DIRS = frozenset({
     "knowledge",
     "lib",
     "templates",
+    "tests",
 })
 _CANONICAL_EXACT_FILES = frozenset({
     ".gitignore",
@@ -57,6 +63,8 @@ _KEY_INSPECTOR_FILES: tuple[tuple[str, str, str], ...] = (
     ("templates/INVARIANTS.template.md", "tier2", "Tier 2 Templates"),
     ("templates/env.sh.template", "tier2", "Tier 2 Templates"),
     ("templates/envrc.template", "tier2", "Tier 2 Templates"),
+    ("templates/policy.toml.template", "tier1", "Host Policy & Config"),
+    ("global/rules/index.md", "tier1", "Global Rules"),
     ("state/schema.sql", "tier1", "SQLite WAL State"),
     ("lib/common.py", "tier1", "Core Stdlib Runtime"),
     ("lib/arch_spec.py", "tier1", "Core Stdlib Runtime"),
@@ -71,6 +79,7 @@ _KEY_INSPECTOR_FILES: tuple[tuple[str, str, str], ...] = (
     ("bin/check-router-budget", "tier1", "CLI Binaries"),
     ("bin/install-scheduler", "tier1", "CLI Binaries"),
     ("gates/detectors/check_layer_boundary.py", "tier1", "Hard Gates (AST)"),
+    ("gates/proposals/README.md", "tier1", "Gate Proposals"),
     ("adapters/oh-my-pi/os-capture-ext.ts", "tier1", "Agent Adapters"),
     ("knowledge/anti-patterns.md", "tier1", "Knowledge & ADRs"),
     ("knowledge/adr-index.md", "tier1", "Knowledge & ADRs"),
@@ -202,6 +211,8 @@ def _extract_script_summary(path: Path, text: str) -> str:
                 return _truncate(cleaned, 120)
         else:
             break
+    if path.suffix == ".toml" or path.name.endswith(".toml.template"):
+        return "Host policy TOML template (capture exclusions, router bounds, adopted projects)"
     return f"{path.name} source file"
 
 
@@ -215,6 +226,8 @@ def _infer_lang(relpath: str, text: str) -> str:
         return "typescript"
     if suffix in (".md", ".markdown"):
         return "markdown"
+    if suffix == ".toml" or relpath.endswith(".toml.template"):
+        return "toml"
     if suffix in (".sh", ".zsh", ".bash") or "env.sh" in relpath or "envrc" in relpath:
         return "shell"
     return "text"
@@ -371,6 +384,79 @@ def _hash_entries(entries: dict[str, tuple[bytes, bool]]) -> tuple[str, int]:
     return hasher.hexdigest(), len(entries)
 
 
+def _count_markdown_table_entries(text: str) -> int:
+    count = 0
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith("|") or not s.endswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if not cells:
+            continue
+        first = cells[0].lower()
+        if first in ("rule id", "rule_id") or all(
+            set(c) <= {"-", ":", " "} for c in cells if c
+        ):
+            continue
+        if all(c in ("", "—", "-") for c in cells) or first in ("—", "-"):
+            continue
+        count += 1
+    return count
+
+
+def _validate_router_calibrated(text: str) -> dict[str, Any]:
+    """Validate router markdown and expose calibrated v2.6 proxy budget fields."""
+    raw = validate_router_text(text)
+    proxy_tokens = int(raw.get("proxy_tokens", raw.get("tokens", estimate_tokens(text))))
+    has_code_block = bool(raw.get("has_code_block", False))
+    warn_limit = int(raw.get("warn_limit", DEFAULT_ROUTER_WARN_LIMIT))
+    if "hard_limit" in raw:
+        hard_limit = int(raw["hard_limit"])
+        absolute_max = int(raw.get("absolute_max", DEFAULT_ROUTER_ABSOLUTE_MAX))
+        estimator = str(raw.get("estimator", DEFAULT_TOKEN_ESTIMATOR))
+        errors = list(raw.get("errors", []))
+        warnings = list(raw.get("warnings", []))
+        warn = bool(raw.get("warn", warn_limit < proxy_tokens <= hard_limit))
+        ok = bool(raw.get("ok", not errors))
+    else:
+        # Graceful fallback when running against legacy v2.5 validate_router_text() during parallel edits.
+        hard_limit = DEFAULT_ROUTER_HARD_LIMIT
+        absolute_max = DEFAULT_ROUTER_ABSOLUTE_MAX
+        estimator = DEFAULT_TOKEN_ESTIMATOR
+        errors = []
+        warnings = []
+        if not text.strip():
+            errors.append("Router text is empty.")
+        if has_code_block:
+            errors.append("Fenced code blocks (``` or ~~~) are forbidden in AGENTS router.")
+        if proxy_tokens > hard_limit:
+            errors.append(
+                f"Estimated proxy tokens ({proxy_tokens}) exceed hard limit ({hard_limit})."
+            )
+        warn = warn_limit < proxy_tokens <= hard_limit
+        if warn:
+            warnings.append(
+                f"Estimated proxy tokens ({proxy_tokens}) exceed warn threshold ({warn_limit}); "
+                f"hard limit is {hard_limit}."
+            )
+        ok = len(errors) == 0
+
+    return {
+        "ok": ok,
+        "warn": warn,
+        "tokens": proxy_tokens,
+        "proxy_tokens": proxy_tokens,
+        "limit": hard_limit,
+        "warn_limit": warn_limit,
+        "hard_limit": hard_limit,
+        "absolute_max": absolute_max,
+        "estimator": estimator,
+        "has_code_block": has_code_block,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
 def scan_repository(repo_root: Path, *, staged_only: bool | None = None) -> dict[str, Any]:
     """Scan repository source files and produce a deterministic inventory.
 
@@ -388,11 +474,17 @@ def scan_repository(repo_root: Path, *, staged_only: bool | None = None) -> dict
     def _text(rel: str) -> str:
         return entries[rel][0].decode("utf-8", errors="replace")
 
-    # 1. Global rules (global/rules/*.md)
+    # 1. Global rules (global/rules/*.md excluding compiled index.md)
     rules: list[dict[str, Any]] = []
     for rel in sorted_rels:
         p = Path(rel)
-        if len(p.parts) != 3 or p.parts[0] != "global" or p.parts[1] != "rules" or p.suffix != ".md":
+        if (
+            len(p.parts) != 3
+            or p.parts[0] != "global"
+            or p.parts[1] != "rules"
+            or p.suffix != ".md"
+            or p.name == "index.md"
+        ):
             continue
         text = _text(rel)
         meta, body = _parse_frontmatter(text)
@@ -402,12 +494,44 @@ def scan_repository(repo_root: Path, *, staged_only: bool | None = None) -> dict
                 "name": p.name,
                 "stem": p.stem,
                 "relpath": rel,
+                "scope": meta.get("scope", "global"),
+                "stack": meta.get("stack", ""),
                 "tokens": estimate_tokens(text),
                 "summary": _extract_markdown_summary(body, meta),
                 "valid_from": meta.get("valid_from", ""),
                 "delete_cond": _extract_delete_cond(text, meta),
             }
         )
+
+    # 1b. Compiled rule index (global/rules/index.md)
+    rules_index_rel = "global/rules/index.md"
+    if rules_index_rel in entries:
+        idx_text = _text(rules_index_rel)
+        idx_meta, idx_body = _parse_frontmatter(idx_text)
+        m_auto = re.search(
+            r"<!--\s*AUTO-RULES-INDEX:START\s*-->(.*?)<!--\s*AUTO-RULES-INDEX:END\s*-->",
+            idx_text,
+            flags=re.DOTALL,
+        )
+        rules_index_info: dict[str, Any] = {
+            "exists": True,
+            "relpath": rules_index_rel,
+            "tokens": estimate_tokens(idx_text),
+            "proxy_tokens": estimate_tokens(idx_text),
+            "entry_count": _count_markdown_table_entries(idx_text),
+            "auto_entry_count": _count_markdown_table_entries(m_auto.group(1)) if m_auto else 0,
+            "summary": _extract_markdown_summary(idx_body, idx_meta),
+        }
+    else:
+        rules_index_info = {
+            "exists": False,
+            "relpath": rules_index_rel,
+            "tokens": 0,
+            "proxy_tokens": 0,
+            "entry_count": 0,
+            "auto_entry_count": 0,
+            "summary": "global/rules/index.md not found",
+        }
 
     # 2. Global skills (global/skills/*/SKILL.md)
     skills: list[dict[str, Any]] = []
@@ -449,6 +573,37 @@ def scan_repository(repo_root: Path, *, staged_only: bool | None = None) -> dict
                 "stem": p.stem,
                 "relpath": rel,
                 "summary": _extract_python_docstring(text) or "Hard Gate AST detector",
+            }
+        )
+
+    # 3b. Non-Python Hard Gate proposals (gates/proposals/*.md)
+    proposals: list[dict[str, Any]] = []
+    for rel in sorted_rels:
+        p = Path(rel)
+        if (
+            len(p.parts) != 3
+            or p.parts[0] != "gates"
+            or p.parts[1] != "proposals"
+            or p.suffix != ".md"
+            or p.name.startswith(".")
+        ):
+            continue
+        text = _text(rel)
+        meta, body = _parse_frontmatter(text)
+        kind = "guide" if p.name.upper() == "README.MD" else "proposal"
+        proposals.append(
+            {
+                "id": meta.get("proposal_id") or meta.get("rule_id") or p.stem,
+                "name": p.name,
+                "stem": p.stem,
+                "kind": kind,
+                "relpath": rel,
+                "project_id": meta.get("project_id", ""),
+                "scope": meta.get("scope", ""),
+                "stack": meta.get("stack", ""),
+                "status": meta.get("status", ""),
+                "tokens": estimate_tokens(text),
+                "summary": _extract_markdown_summary(body, meta),
             }
         )
 
@@ -524,7 +679,7 @@ def scan_repository(repo_root: Path, *, staged_only: bool | None = None) -> dict
             flags=re.IGNORECASE,
         )
 
-    # 8. Knowledge, blueprints, lib
+    # 8. Knowledge, blueprints, lib, tests
     knowledge: list[dict[str, Any]] = []
     for rel in sorted_rels:
         p = Path(rel)
@@ -571,16 +726,46 @@ def scan_repository(repo_root: Path, *, staged_only: bool | None = None) -> dict
             }
         )
 
+    tests_list: list[dict[str, Any]] = []
+    for rel in sorted_rels:
+        p = Path(rel)
+        if (
+            len(p.parts) < 2
+            or p.parts[0] != "tests"
+            or p.suffix != ".py"
+            or p.name == "__init__.py"
+            or p.name.startswith(".")
+        ):
+            continue
+        text = _text(rel)
+        tests_list.append(
+            {
+                "name": p.name,
+                "stem": p.stem,
+                "relpath": rel,
+                "lines": len(text.splitlines()),
+                "tokens": estimate_tokens(text),
+                "summary": _extract_python_docstring(text) or f"{p.name} unit tests",
+            }
+        )
+
     # 9. Validate templates/AGENTS.router.md
     if "templates/AGENTS.router.md" in entries:
-        router_check = validate_router_text(_text("templates/AGENTS.router.md"))
+        router_check = _validate_router_calibrated(_text("templates/AGENTS.router.md"))
     else:
         router_check = {
             "ok": False,
+            "warn": False,
             "tokens": 0,
-            "limit": 500,
+            "proxy_tokens": 0,
+            "limit": DEFAULT_ROUTER_HARD_LIMIT,
+            "warn_limit": DEFAULT_ROUTER_WARN_LIMIT,
+            "hard_limit": DEFAULT_ROUTER_HARD_LIMIT,
+            "absolute_max": DEFAULT_ROUTER_ABSOLUTE_MAX,
+            "estimator": DEFAULT_TOKEN_ESTIMATOR,
             "has_code_block": False,
             "errors": ["templates/AGENTS.router.md not found"],
+            "warnings": [],
         }
 
     # 10. Deterministic spec_hash
@@ -609,12 +794,18 @@ def scan_repository(repo_root: Path, *, staged_only: bool | None = None) -> dict
         _add_inspector_file(rel, tier, group)
     for item in rules:
         _add_inspector_file(item["relpath"], "tier1", "Global Rules")
+    if rules_index_info["exists"]:
+        _add_inspector_file(rules_index_rel, "tier1", "Global Rules")
     for item in gates:
         _add_inspector_file(item["relpath"], "tier1", "Hard Gates (AST)")
+    for item in proposals:
+        _add_inspector_file(item["relpath"], "tier1", "Gate Proposals")
     for item in adapters:
         _add_inspector_file(item["relpath"], "tier1", "Agent Adapters")
     for item in skills:
         _add_inspector_file(item["relpath"], "tier1", "Control Skills")
+    for item in tests_list:
+        _add_inspector_file(item["relpath"], "tier1", "Test Suite")
 
     return {
         "repo_display_root": REPO_DISPLAY_ROOT,
@@ -626,19 +817,30 @@ def scan_repository(repo_root: Path, *, staged_only: bool | None = None) -> dict
             "rules": len(rules),
             "skills": len(skills),
             "gates": len(gates),
+            "proposals": len(proposals),
+            "tests": len(tests_list),
             "bins": len(bins),
             "adapters": len(adapters),
             "templates": len(templates),
             "knowledge": len(knowledge),
             "blueprints": len(blueprints),
             "libs": len(libs),
-            "router_tokens": int(router_check.get("tokens", 0)),
-            "router_limit": int(router_check.get("limit", 500)),
+            "rules_index_entries": int(rules_index_info["entry_count"]),
+            "rules_index_tokens": int(rules_index_info["tokens"]),
+            "router_tokens": int(router_check["proxy_tokens"]),
+            "router_proxy_tokens": int(router_check["proxy_tokens"]),
+            "router_warn_limit": int(router_check["warn_limit"]),
+            "router_hard_limit": int(router_check["hard_limit"]),
+            "router_limit": int(router_check["hard_limit"]),
+            "router_absolute_max": int(router_check["absolute_max"]),
         },
         "router": router_check,
         "rules": rules,
+        "rules_index": rules_index_info,
         "skills": skills,
         "gates": gates,
+        "proposals": proposals,
+        "tests": tests_list,
         "bins": bins,
         "adapters": adapters,
         "templates": templates,
@@ -659,10 +861,13 @@ def scan_repository(repo_root: Path, *, staged_only: bool | None = None) -> dict
 
 def _inventory_badge_text(inv: dict[str, Any]) -> str:
     c = inv["counts"]
+    warn_lim = c.get("router_warn_limit", DEFAULT_ROUTER_WARN_LIMIT)
+    hard_lim = c.get("router_hard_limit", c.get("router_limit", DEFAULT_ROUTER_HARD_LIMIT))
     return (
-        f"Rules: {c['rules']} | Skills: {c['skills']} | Hard Gates: {c['gates']} "
-        f"| Router Budget: {c['router_tokens']}/{c['router_limit']} tok "
-        f"| Spec Hash: #{inv['spec_hash7']}"
+        f"Rules: {c['rules']} | Skills: {c['skills']} | Gates: {c['gates']} "
+        f"| Proposals: {c.get('proposals', 0)} "
+        f"| Router: {c['router_tokens']} ({warn_lim}/{hard_lim} proxy tok) "
+        f"| #{inv['spec_hash7']}"
     )
 
 
@@ -727,7 +932,7 @@ def _svg_uml_frame(w: int, h: int, kind: str, title: str, badge_text: str, penta
     px_end = x0 + pentagon_w
     py_end = y0 + 34
     notch = 14
-    badge_w = 648
+    badge_w = 708
     badge_x = w - 24 - badge_w
     badge_cx = badge_x + badge_w / 2
     return (
@@ -740,7 +945,7 @@ def _svg_uml_frame(w: int, h: int, kind: str, title: str, badge_text: str, penta
         f'<tspan dx="6" font-weight="600" fill="#e2e8f0">{_esc(title)}</tspan>'
         "</text>"
         f'<rect x="{badge_x}" y="{y0 + 5}" width="{badge_w}" height="24" rx="6" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>'
-        f'<text x="{badge_cx:.1f}" y="{y0 + 21}" text-anchor="middle" font-family="{MONO_FONT}" font-size="10.5" fill="#94a3b8">'
+        f'<text x="{badge_cx:.1f}" y="{y0 + 21}" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">'
         f"{_esc(badge_text)}"
         "</text>"
         "</g>"
@@ -752,11 +957,17 @@ def _render_svg_00_overview(inv: dict[str, Any]) -> str:
     n_rules = c["rules"]
     n_skills = c["skills"]
     n_gates = c["gates"]
+    n_props = c.get("proposals", 0)
     r_tok = c["router_tokens"]
-    r_lim = c["router_limit"]
+    r_warn = c.get("router_warn_limit", DEFAULT_ROUTER_WARN_LIMIT)
+    r_hard = c.get("router_hard_limit", c.get("router_limit", DEFAULT_ROUTER_HARD_LIMIT))
     badge = _inventory_badge_text(inv)
     router_ok = "PASS" if inv["router"].get("ok") else "CHECK"
-    router_color = "#34d399" if inv["router"].get("ok") else "#fb7185"
+    if inv["router"].get("ok") and inv["router"].get("warn"):
+        router_ok = "WARN"
+    router_color = "#34d399" if inv["router"].get("ok") and not inv["router"].get("warn") else (
+        "#fbbf24" if inv["router"].get("ok") else "#fb7185"
+    )
 
     parts: list[str] = []
     # Header Bar
@@ -764,57 +975,57 @@ def _render_svg_00_overview(inv: dict[str, Any]) -> str:
         "<g>"
         '<rect x="16" y="14" width="1168" height="66" rx="10" fill="url(#ov_hdr)" stroke="#1e293b" stroke-width="1.2"/>'
         f'<text x="32" y="40" font-family="{SANS_FONT}" font-size="17" font-weight="700" fill="#e2e8f0">'
-        f'{_esc("AI-Native Personal Engineering OS v2.5 — Universal 2-Tier & 4-Agent Architecture")}'
+        f'{_esc("AI-Native Personal Engineering OS v2.6 — Zero-Lock-In 2-Tier & 4-Agent Architecture")}'
         "</text>"
-        '<rect x="32" y="49" width="656" height="23" rx="5" fill="#070b14" stroke="#1e293b" stroke-width="1"/>'
-        f'<text x="360" y="64" text-anchor="middle" font-family="{MONO_FONT}" font-size="10.5" fill="#38bdf8">'
+        '<rect x="32" y="49" width="700" height="23" rx="5" fill="#070b14" stroke="#1e293b" stroke-width="1"/>'
+        f'<text x="382" y="64" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#38bdf8">'
         f"{_esc(badge)}"
         "</text>"
-        '<rect x="708" y="49" width="460" height="23" rx="5" fill="#070b14" stroke="#1e293b" stroke-width="1"/>'
-        f'<text x="938" y="64" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">'
-        f'{_esc(f"macOS · Ubuntu · Docker  |  100% Python 3.11+ Stdlib  |  Router: {router_ok}")}'
+        '<rect x="744" y="49" width="424" height="23" rx="5" fill="#070b14" stroke="#1e293b" stroke-width="1"/>'
+        f'<text x="956" y="64" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">'
+        f'{_esc(f"macOS · Ubuntu · Docker | Stdlib 3.11+ | Zero-Lock-In | {router_ok}")}'
         "</text>"
         "</g>"
     )
 
-    # Left Column: Tier 1 SSOT
+    # Left Column: Tier 1 Host & SSOT
     parts.append(
         "<g>"
         '<rect x="24" y="96" width="320" height="284" rx="10" fill="url(#ov_panel)" stroke="#38bdf8" stroke-width="1.6"/>'
         '<rect x="24" y="96" width="320" height="38" rx="10" fill="#0f2338" stroke="#38bdf8" stroke-width="1"/>'
         f'<text x="184" y="114" text-anchor="middle" font-family="{SANS_FONT}" font-size="13" font-weight="700" fill="#e2e8f0">'
-        f'{_esc("Tier 1 SSOT (~/my-engineering-os)")}'
+        f'{_esc("Tier 1 Host (~/my-engineering-os)")}'
         "</text>"
         f'<text x="184" y="128" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#38bdf8">'
-        f'{_esc("Read-Only Symlink · Git Single Source of Truth")}'
+        f'{_esc("policy.toml Authority · Read-Only Symlink SSOT")}'
         "</text>"
         '<rect x="40" y="146" width="288" height="48" rx="7" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
         f'<text x="52" y="166" font-family="{SANS_FONT}" font-size="12" font-weight="600" fill="#e2e8f0">'
-        f'{_esc(f"Global Rules ({n_rules} files)")}'
+        f'{_esc(f"Rules ({n_rules}) + rules/index.md")}'
         "</text>"
-        f'<text x="52" y="184" font-family="{MONO_FONT}" font-size="10" fill="#94a3b8">'
-        f'{_esc("global/rules/*.md · Bad/Good + delete_cond")}'
+        f'<text x="52" y="184" font-family="{MONO_FONT}" font-size="9.3" fill="#94a3b8">'
+        f'{_esc("index.md retrieval · Bad/Good + delete_cond")}'
         "</text>"
         '<rect x="40" y="202" width="288" height="48" rx="7" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
         f'<text x="52" y="222" font-family="{SANS_FONT}" font-size="12" font-weight="600" fill="#e2e8f0">'
-        f'{_esc(f"Control Skills ({n_skills} prompts)")}'
+        f'{_esc(f"Skills ({n_skills}) & Host policy.toml")}'
         "</text>"
-        f'<text x="52" y="240" font-family="{MONO_FONT}" font-size="10" fill="#94a3b8">'
-        f'{_esc("01-plan-gate .. 09-os-capture (4-Agent)")}'
+        f'<text x="52" y="240" font-family="{MONO_FONT}" font-size="9.3" fill="#94a3b8">'
+        f'{_esc("01..09 skills · exclusions & budget bounds")}'
         "</text>"
         '<rect x="40" y="258" width="288" height="48" rx="7" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
         f'<text x="52" y="278" font-family="{SANS_FONT}" font-size="12" font-weight="600" fill="#e2e8f0">'
-        f'{_esc("Blueprints & Tier 2 Templates")}'
+        f'{_esc("Standalone Templates (0 os-run)")}'
         "</text>"
-        f'<text x="52" y="296" font-family="{MONO_FONT}" font-size="10" fill="{router_color}">'
-        f'{_esc(f"AGENTS.router.md ({r_tok}/{r_lim} tok · 0 code)")}'
+        f'<text x="52" y="296" font-family="{MONO_FONT}" font-size="9.3" fill="{router_color}">'
+        f'{_esc(f"Router: {r_tok} ({r_warn}/{r_hard} proxy tok · 0 code)")}'
         "</text>"
         '<rect x="40" y="314" width="288" height="52" rx="7" fill="#0a1222" stroke="#34d399" stroke-width="1.2"/>'
         f'<text x="52" y="335" font-family="{SANS_FONT}" font-size="12" font-weight="600" fill="#34d399">'
-        f'{_esc(f"Hard Gates ({n_gates} AST Detectors)")}'
+        f'{_esc(f"Gates ({n_gates} AST) & Proposals ({n_props})")}'
         "</text>"
-        f'<text x="52" y="353" font-family="{MONO_FONT}" font-size="10" fill="#94a3b8">'
-        f'{_esc("gates/detectors/*.py · Pre-commit Block")}'
+        f'<text x="52" y="353" font-family="{MONO_FONT}" font-size="9.3" fill="#94a3b8">'
+        f'{_esc("detectors/*.py | gates/proposals/*.md")}'
         "</text>"
         "</g>"
     )
@@ -828,43 +1039,43 @@ def _render_svg_00_overview(inv: dict[str, Any]) -> str:
         f'{_esc("4-Agent Universal Adapter")}'
         "</text>"
         f'<text x="600" y="128" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#818cf8">'
-        f'{_esc("Day Hot Path · Zero Daemon · Fail-Open")}'
+        f'{_esc("Passive Hooks vs Selective os-run · Dedup")}'
         "</text>"
         '<rect x="440" y="146" width="154" height="54" rx="7" fill="#0a1222" stroke="#38bdf8" stroke-width="1.1"/>'
         f'<text x="517" y="168" text-anchor="middle" font-family="{MONO_FONT}" font-size="12" font-weight="700" fill="#38bdf8">claude</text>'
-        f'<text x="517" y="186" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">PostToolUse Hook</text>'
+        f'<text x="517" y="186" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">PostToolUse Passive</text>'
         '<rect x="606" y="146" width="154" height="54" rx="7" fill="#0a1222" stroke="#818cf8" stroke-width="1.1"/>'
         f'<text x="683" y="168" text-anchor="middle" font-family="{MONO_FONT}" font-size="12" font-weight="700" fill="#818cf8">codex</text>'
-        f'<text x="683" y="186" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">AGENTS.md + os-run</text>'
+        f'<text x="683" y="186" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">index.md + os-run --</text>'
         '<rect x="440" y="210" width="154" height="54" rx="7" fill="#0a1222" stroke="#34d399" stroke-width="1.1"/>'
         f'<text x="517" y="232" text-anchor="middle" font-family="{MONO_FONT}" font-size="12" font-weight="700" fill="#34d399">oh-my-pi</text>'
-        f'<text x="517" y="250" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">os-capture-ext.ts</text>'
+        f'<text x="517" y="250" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">ext.ts (OS_RUN dedup)</text>'
         '<rect x="606" y="210" width="154" height="54" rx="7" fill="#0a1222" stroke="#fbbf24" stroke-width="1.1"/>'
         f'<text x="683" y="232" text-anchor="middle" font-family="{MONO_FONT}" font-size="12" font-weight="700" fill="#fbbf24">agy</text>'
-        f'<text x="683" y="250" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">Antigravity Skills</text>'
+        f'<text x="683" y="250" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">Skills + index + os-run</text>'
         '<rect x="440" y="276" width="320" height="90" rx="8" fill="#0c1528" stroke="#1e293b" stroke-width="1.2"/>'
         f'<text x="600" y="297" text-anchor="middle" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#e2e8f0">'
-        f'{_esc("Universal Capture & Execution Layer")}'
+        f'{_esc("redact() + policy.toml Filter + Tier 2")}'
         "</text>"
-        f'<text x="600" y="317" text-anchor="middle" font-family="{MONO_FONT}" font-size="10" fill="#38bdf8">'
-        f'{_esc("os-run <cmd> (real-time tee + exact exit)")}'
+        f'<text x="600" y="317" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.4" fill="#38bdf8">'
+        f'{_esc("os-run -- <cmd> (OS_RUN_ACTIVE=1 · exact rc)")}'
         "</text>"
-        f'<text x="600" y="335" text-anchor="middle" font-family="{MONO_FONT}" font-size="10" fill="#fbbf24">'
-        f'{_esc("os-capture --hook (fail-open · always exit 0)")}'
+        f'<text x="600" y="335" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.4" fill="#fbbf24">'
+        f'{_esc("os-capture (redact() · policy.toml · exit 0)")}'
         "</text>"
-        f'<text x="600" y="353" text-anchor="middle" font-family="{MONO_FONT}" font-size="8.8" fill="#94a3b8">'
-        f'{_esc("Tier 2 Project: AGENTS.md -> CLAUDE.md + INVARIANTS.md")}'
+        f'<text x="600" y="353" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.0" fill="#94a3b8">'
+        f'{_esc("Tier 2: --adopt (0B) | opt staged pre-commit")}'
         "</text>"
         "</g>"
     )
 
-    # Right Column: 2-Stage Nightly Curator
+    # Right Column: 2-Stage Stack-Branched Curator
     parts.append(
         "<g>"
         '<rect x="856" y="96" width="320" height="284" rx="10" fill="url(#ov_panel)" stroke="#34d399" stroke-width="1.6"/>'
         '<rect x="856" y="96" width="320" height="38" rx="10" fill="#0d2621" stroke="#34d399" stroke-width="1"/>'
         f'<text x="1016" y="114" text-anchor="middle" font-family="{SANS_FONT}" font-size="13" font-weight="700" fill="#e2e8f0">'
-        f'{_esc("2-Stage Nightly Curator")}'
+        f'{_esc("2-Stage Stack-Branched Curator")}'
         "</text>"
         f'<text x="1016" y="128" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#34d399">'
         f'{_esc("04:00 Batch · Isolated /tmp Worktree")}'
@@ -880,22 +1091,22 @@ def _render_svg_00_overview(inv: dict[str, Any]) -> str:
         f'<text x="884" y="222" font-family="{SANS_FONT}" font-size="11.5" font-weight="600" fill="#fbbf24">'
         f'{_esc("2. Stage 1: 0-Token SQLite & Doc Rot")}'
         "</text>"
-        f'<text x="884" y="240" font-family="{MONO_FONT}" font-size="9.8" fill="#94a3b8">'
+        f'<text x="884" y="240" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">'
         f'{_esc("<0.15s · skip worktree if 0 candidates")}'
         "</text>"
         '<rect x="872" y="258" width="288" height="48" rx="7" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
         f'<text x="884" y="278" font-family="{SANS_FONT}" font-size="11.5" font-weight="600" fill="#818cf8">'
-        f'{_esc("3. Stage 2: /tmp Isolated Worktree")}'
+        f'{_esc("3. Stage 2: Stack-Branched /tmp WT")}'
         "</text>"
-        f'<text x="884" y="296" font-family="{MONO_FONT}" font-size="9.8" fill="#94a3b8">'
-        f'{_esc("paperthin ssotize + NVIDIA AutoFA")}'
+        f'<text x="884" y="296" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">'
+        f'{_esc("Python -> AST | Non-Py -> rule + proposals")}'
         "</text>"
         '<rect x="872" y="314" width="288" height="52" rx="7" fill="#0a1222" stroke="#34d399" stroke-width="1.2"/>'
         f'<text x="884" y="335" font-family="{SANS_FONT}" font-size="11.5" font-weight="600" fill="#34d399">'
         f'{_esc("4. Morning PR Gate (os-review)")}'
         "</text>"
-        f'<text x="884" y="353" font-family="{MONO_FONT}" font-size="9.8" fill="#94a3b8">'
-        f'{_esc("os-render-docs --stage -> curate/* PR")}'
+        f'<text x="884" y="353" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">'
+        f'{_esc("rebuild rules/index.md + os-render-docs")}'
         "</text>"
         "</g>"
     )
@@ -905,20 +1116,20 @@ def _render_svg_00_overview(inv: dict[str, Any]) -> str:
         "<g>"
         '<rect x="24" y="416" width="752" height="106" rx="10" fill="url(#ov_panel)" stroke="#fbbf24" stroke-width="1.5"/>'
         f'<text x="40" y="440" font-family="{SANS_FONT}" font-size="13" font-weight="700" fill="#fbbf24">'
-        f'{_esc("SQLite 3 (WAL) Async Event Ledger — state/events.db")}'
+        f'{_esc("SQLite 3 (WAL) Redacted Event Ledger — state/events.db")}'
         "</text>"
-        f'<text x="760" y="440" text-anchor="end" font-family="{MONO_FONT}" font-size="10" fill="#94a3b8">'
-        f'{_esc("90d (session, branch) Dedup · Docker TRUNCATE Fallback")}'
+        f'<text x="760" y="440" text-anchor="end" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">'
+        f'{_esc("redact() + project_id + 90d Dedup · TRUNCATE Fallback")}'
         "</text>"
         '<rect x="40" y="454" width="228" height="52" rx="7" fill="#0a1222" stroke="#1e293b" stroke-width="1.1"/>'
         f'<text x="52" y="474" font-family="{MONO_FONT}" font-size="11" font-weight="700" fill="#e2e8f0">events</text>'
-        f'<text x="52" y="492" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">hook | wrapper | manual</text>'
+        f'<text x="52" y="492" font-family="{MONO_FONT}" font-size="9.3" fill="#94a3b8">redact() + project_id + rc</text>'
         '<rect x="284" y="454" width="242" height="52" rx="7" fill="#0a1222" stroke="#1e293b" stroke-width="1.1"/>'
         f'<text x="296" y="474" font-family="{MONO_FONT}" font-size="11" font-weight="700" fill="#38bdf8">v_promotion_candidates</text>'
-        f'<text x="296" y="492" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">{_esc("hits >= 2 OR invariant (90d)")}</text>'
+        f'<text x="296" y="492" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">{_esc("project_spread (git-common-dir)")}</text>'
         '<rect x="542" y="454" width="218" height="52" rx="7" fill="#0a1222" stroke="#1e293b" stroke-width="1.1"/>'
         f'<text x="554" y="474" font-family="{MONO_FONT}" font-size="11" font-weight="700" fill="#34d399">rule_registry</text>'
-        f'<text x="554" y="492" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">soft_rule | hard_gate + TTL</text>'
+        f'<text x="554" y="492" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">scope + soft_rule | hard_gate</text>'
         "</g>"
     )
 
@@ -927,15 +1138,15 @@ def _render_svg_00_overview(inv: dict[str, Any]) -> str:
         "<g>"
         '<rect x="800" y="416" width="376" height="106" rx="10" fill="url(#ov_panel)" stroke="#38bdf8" stroke-width="1.4"/>'
         f'<text x="816" y="439" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#e2e8f0">'
-        f'{_esc("100% Python Stdlib — Resource & Latency Budget")}'
+        f'{_esc("100% Python Stdlib — Resource & Proxy Budget")}'
         "</text>"
         '<rect x="816" y="449" width="166" height="24" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1"/>'
         f'<text x="899" y="465" text-anchor="middle" font-family="{MONO_FONT}" font-size="10" fill="#34d399">Idle RAM: 0 MB</text>'
         '<rect x="994" y="449" width="166" height="24" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1"/>'
-        f'<text x="1077" y="465" text-anchor="middle" font-family="{MONO_FONT}" font-size="10" fill="#38bdf8">Hook Latency: ~25ms</text>'
+        f'<text x="1077" y="465" text-anchor="middle" font-family="{MONO_FONT}" font-size="10" fill="#38bdf8">Target Repo: 0B (--adopt)</text>'
         '<rect x="816" y="483" width="344" height="26" rx="5" fill="#07101f" stroke="#1e293b" stroke-width="1"/>'
-        f'<text x="988" y="500" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" font-weight="600" fill="#fbbf24">'
-        f'{_esc("Idle RAM 0MB | Hook ~25ms | Stage1 <0.15s | DB ~28MB/yr")}'
+        f'<text x="988" y="500" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.0" font-weight="600" fill="#fbbf24">'
+        f'{_esc("500/800/1200 proxy tok | Hook ~25ms | Stage1 <0.15s")}'
         "</text>"
         "</g>"
     )
@@ -945,17 +1156,17 @@ def _render_svg_00_overview(inv: dict[str, Any]) -> str:
         "<g>"
         '<line x1="348" y1="214" x2="420" y2="214" stroke="#38bdf8" stroke-width="2" '
         'marker-start="url(#ov_arr_cyan_rev)" marker-end="url(#ov_arr_cyan)"/>'
-        f'<text x="384" y="203" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#38bdf8">Symlink</text>'
-        f'<text x="384" y="230" text-anchor="middle" font-family="{MONO_FONT}" font-size="9" fill="#94a3b8">Read-Only</text>'
+        f'<text x="384" y="203" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#38bdf8">Symlink</text>'
+        f'<text x="384" y="230" text-anchor="middle" font-family="{MONO_FONT}" font-size="9" fill="#94a3b8">index.md</text>'
         '<line x1="600" y1="380" x2="600" y2="412" stroke="#fbbf24" stroke-width="2" marker-end="url(#ov_arr_amber)"/>'
-        f'<text x="610" y="401" font-family="{MONO_FONT}" font-size="9.5" fill="#fbbf24">Async Write (~25ms)</text>'
+        f'<text x="610" y="401" font-family="{MONO_FONT}" font-size="9.2" fill="#fbbf24">redact() + WAL (~25ms)</text>'
         '<path d="M 776 446 L 818 446 L 818 226 L 852 226" fill="none" stroke="#34d399" stroke-width="2" '
         'stroke-dasharray="6,4" marker-end="url(#ov_arr_emerald)"/>'
         f'<text x="818" y="216" text-anchor="middle" font-family="{MONO_FONT}" font-size="9" fill="#34d399">90d Query</text>'
         '<path d="M 1016 96 L 1016 86 L 184 86 L 184 93" fill="none" stroke="#34d399" stroke-width="1.6" '
         'stroke-dasharray="5,4" marker-end="url(#ov_arr_emerald)"/>'
         f'<text x="600" y="92" text-anchor="middle" font-family="{MONO_FONT}" font-size="9" fill="#34d399">'
-        f'{_esc("Morning PR Merge (curate/* -> main) + os-render-docs")}'
+        f'{_esc("Morning PR Merge (curate/* -> main) + index.md + os-render-docs")}'
         "</text>"
         "</g>"
     )
@@ -967,9 +1178,13 @@ def _render_svg_01_composite(inv: dict[str, Any]) -> str:
     n_rules = c["rules"]
     n_skills = c["skills"]
     n_gates = c["gates"]
+    n_props = c.get("proposals", 0)
     n_bins = c["bins"]
+    n_tests = c.get("tests", 0)
+    n_idx_entries = c.get("rules_index_entries", 0)
     r_tok = c["router_tokens"]
-    r_lim = c["router_limit"]
+    r_warn = c.get("router_warn_limit", DEFAULT_ROUTER_WARN_LIMIT)
+    r_hard = c.get("router_hard_limit", c.get("router_limit", DEFAULT_ROUTER_HARD_LIMIT))
     badge = _inventory_badge_text(inv)
 
     parts: list[str] = [
@@ -977,9 +1192,9 @@ def _render_svg_01_composite(inv: dict[str, Any]) -> str:
             1200,
             620,
             "cmp",
-            "PersonalEngineeringOS_v25_StaticBinding",
+            "PersonalEngineeringOS_v26_ZeroLockIn",
             badge,
-            pentagon_w=390,
+            pentagon_w=380,
         )
     ]
 
@@ -990,41 +1205,41 @@ def _render_svg_01_composite(inv: dict[str, Any]) -> str:
         '<rect x="38" y="76" width="330" height="52" rx="8" fill="#0f2338" stroke="#38bdf8" stroke-width="1"/>'
         f'<text x="203" y="92" text-anchor="middle" font-family="{MONO_FONT}" font-size="10" fill="#38bdf8">{_esc("«system»")}</text>'
         f'<text x="203" y="108" text-anchor="middle" font-family="{SANS_FONT}" font-size="12.5" font-weight="700" fill="#e2e8f0">'
-        f'{_esc("Tier 1: ~/my-engineering-os")}'
+        f'{_esc("Tier 1: Host & ~/my-engineering-os")}'
         "</text>"
         f'<text x="203" y="122" text-anchor="middle" font-family="{MONO_FONT}" font-size="9" fill="#94a3b8">'
-        f'{_esc("(Read-Only SSOT Repository)")}'
+        f'{_esc("(policy.toml + Read-Only SSOT)")}'
         "</text>"
         '<rect x="54" y="138" width="298" height="46" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
-        f'<text x="66" y="157" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#e2e8f0">'
-        f'{_esc(f"rules : global/rules/*.md [{n_rules}]")}'
+        f'<text x="66" y="157" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#e2e8f0">'
+        f'{_esc(f"rules [{n_rules}] + rules/index.md [{n_idx_entries}]")}'
         "</text>"
-        f'<text x="66" y="174" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">Bad/Good snippets + delete_cond</text>'
+        f'<text x="66" y="174" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">On-demand retrieval (&lt;=25 / &lt;=350t)</text>'
         '<rect x="54" y="194" width="298" height="46" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
-        f'<text x="66" y="213" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#e2e8f0">'
-        f'{_esc(f"skills : global/skills/* [{n_skills}]")}'
+        f'<text x="66" y="213" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#e2e8f0">'
+        f'{_esc(f"policy.toml + skills [{n_skills}]")}'
         "</text>"
-        f'<text x="66" y="230" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">01-plan-gate .. 09-os-capture</text>'
+        f'<text x="66" y="230" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">exclusions · 500/800/1200 bounds</text>'
         '<rect x="54" y="250" width="298" height="46" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
-        f'<text x="66" y="269" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#e2e8f0">'
-        f'{_esc("templates : AGENTS.router.md")}'
+        f'<text x="66" y="269" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#e2e8f0">'
+        f'{_esc(f"templates : AGENTS.router.md [{n_tests}t]")}'
         "</text>"
-        f'<text x="66" y="286" font-family="{MONO_FONT}" font-size="9.5" fill="#38bdf8">'
-        f'{_esc(f"Budget: {r_tok}/{r_lim} tok · 0 fenced blocks")}'
+        f'<text x="66" y="286" font-family="{MONO_FONT}" font-size="9.2" fill="#38bdf8">'
+        f'{_esc(f"{r_tok}t ({r_warn}/{r_hard} proxy tok) · 0 fenced")}'
         "</text>"
         '<rect x="54" y="306" width="298" height="46" rx="5" fill="#0a1222" stroke="#fbbf24" stroke-width="1.1"/>'
-        f'<text x="66" y="325" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#fbbf24">ledger : state/events.db (WAL)</text>'
-        f'<text x="66" y="342" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">events + v_promotion_candidates</text>'
+        f'<text x="66" y="325" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#fbbf24">ledger : state/events.db (WAL)</text>'
+        f'<text x="66" y="342" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">redact() + project_id + spread</text>'
         '<rect x="54" y="362" width="298" height="46" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
-        f'<text x="66" y="381" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#e2e8f0">'
-        f'{_esc(f"renderer : bin/os-render-docs [{n_bins} CLIs]")}'
+        f'<text x="66" y="381" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#e2e8f0">'
+        f'{_esc(f"renderer : os-render-docs [{n_bins} CLIs]")}'
         "</text>"
-        f'<text x="66" y="398" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">Zero-Rot SVG + HTML + README</text>'
+        f'<text x="66" y="398" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">Zero-Rot SVG + HTML + README</text>'
         '<rect x="54" y="418" width="298" height="46" rx="5" fill="#0a1222" stroke="#34d399" stroke-width="1.1"/>'
-        f'<text x="66" y="437" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#34d399">'
-        f'{_esc(f"gates : gates/detectors/*.py [{n_gates}]")}'
+        f'<text x="66" y="437" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#34d399">'
+        f'{_esc(f"gates : AST [{n_gates}] & proposals [{n_props}]")}'
         "</text>"
-        f'<text x="66" y="454" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">AST layer boundary + AutoFA gates</text>'
+        f'<text x="66" y="454" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">detectors/*.py | proposals/*.md</text>'
         '<rect x="361" y="156" width="14" height="14" fill="#070b14" stroke="#38bdf8" stroke-width="1.6"/>'
         f'<text x="354" y="148" text-anchor="end" font-family="{MONO_FONT}" font-size="9.5" fill="#38bdf8">p_symlink</text>'
         '<rect x="361" y="322" width="14" height="14" fill="#070b14" stroke="#fbbf24" stroke-width="1.6"/>'
@@ -1047,23 +1262,23 @@ def _render_svg_01_composite(inv: dict[str, Any]) -> str:
         f'{_esc("(claude | codex | omp | agy)")}'
         "</text>"
         '<rect x="460" y="138" width="280" height="46" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
-        f'<text x="472" y="157" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#38bdf8">claude : ~/.claude/settings.json</text>'
-        f'<text x="472" y="174" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">{_esc("PostToolUse Bash -> os-capture")}</text>'
+        f'<text x="472" y="157" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#38bdf8">claude : settings.json + index</text>'
+        f'<text x="472" y="174" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">{_esc("PostToolUse -> os-capture (dedup)")}</text>'
         '<rect x="460" y="194" width="280" height="46" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
-        f'<text x="472" y="213" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#818cf8">codex : ~/.codex/AGENTS.md</text>'
-        f'<text x="472" y="230" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">Safe symlink + os-run wrapper</text>'
+        f'<text x="472" y="213" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#818cf8">codex : AGENTS.md + rules-index</text>'
+        f'<text x="472" y="230" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">os-run -- &lt;gate&gt; (single cmd)</text>'
         '<rect x="460" y="250" width="280" height="46" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
-        f'<text x="472" y="269" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#34d399">oh-my-pi : os-capture-ext.ts</text>'
-        f'<text x="472" y="286" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">tool_result / tool_execution_end</text>'
+        f'<text x="472" y="269" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#34d399">oh-my-pi : os-capture-ext.ts</text>'
+        f'<text x="472" y="286" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">skip OS_RUN_ACTIVE / BOT_DAEMON</text>'
         '<rect x="460" y="306" width="280" height="46" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
-        f'<text x="472" y="325" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#fbbf24">agy : ~/.gemini/antigravity</text>'
-        f'<text x="472" y="342" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">Skills + AGENTS.md pointer</text>'
+        f'<text x="472" y="325" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#fbbf24">agy : ~/.gemini/antigravity</text>'
+        f'<text x="472" y="342" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">Skills + global-base + rules-index</text>'
         '<rect x="460" y="362" width="280" height="46" rx="5" fill="#0a1222" stroke="#38bdf8" stroke-width="1.1"/>'
-        f'<text x="472" y="381" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#e2e8f0">os-run : Subprocess Tee Wrapper</text>'
-        f'<text x="472" y="398" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">Stream stdout/stderr · log on rc!=0</text>'
+        f'<text x="472" y="381" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#e2e8f0">os-run : OS_RUN_ACTIVE=1</text>'
+        f'<text x="472" y="398" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">policy.toml filter + redact()</text>'
         '<rect x="460" y="418" width="280" height="46" rx="5" fill="#0a1222" stroke="#fbbf24" stroke-width="1.1"/>'
-        f'<text x="472" y="437" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#fbbf24">os-capture : Fail-Open Event Sink</text>'
-        f'<text x="472" y="454" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">normalize_fingerprint · exit 0</text>'
+        f'<text x="472" y="437" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#fbbf24">os-capture : Fail-Open Sink</text>'
+        f'<text x="472" y="454" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">redact() + project_id + exit 0</text>'
         '<rect x="437" y="156" width="14" height="14" fill="#070b14" stroke="#38bdf8" stroke-width="1.6"/>'
         '<rect x="437" y="322" width="14" height="14" fill="#070b14" stroke="#fbbf24" stroke-width="1.6"/>'
         '<rect x="749" y="156" width="14" height="14" fill="#070b14" stroke="#818cf8" stroke-width="1.6"/>'
@@ -1073,36 +1288,36 @@ def _render_svg_01_composite(inv: dict[str, Any]) -> str:
         "</g>"
     )
 
-    # Classifier 3: Tier 2 Project Workspace & Isolated Curation Worktree
+    # Classifier 3: Tier 2 Standalone Project & Isolated Curation Worktree
     parts.append(
         "<g>"
         '<rect x="832" y="76" width="330" height="444" rx="8" fill="url(#cmp_panel)" stroke="#34d399" stroke-width="1.6"/>'
         '<rect x="832" y="76" width="330" height="52" rx="8" fill="#0d2621" stroke="#34d399" stroke-width="1"/>'
         f'<text x="997" y="92" text-anchor="middle" font-family="{MONO_FONT}" font-size="10" fill="#34d399">{_esc("«system»")}</text>'
         f'<text x="997" y="108" text-anchor="middle" font-family="{SANS_FONT}" font-size="12.5" font-weight="700" fill="#e2e8f0">'
-        f'{_esc("Tier 2: Project Workspace")}'
+        f'{_esc("Tier 2: Standalone Repository")}'
         "</text>"
         f'<text x="997" y="122" text-anchor="middle" font-family="{MONO_FONT}" font-size="9" fill="#cbd5e1">'
         f'{_esc("& Isolated Curation Worktree")}'
         "</text>"
         '<rect x="848" y="138" width="298" height="46" rx="5" fill="#0a1222" stroke="#818cf8" stroke-width="1.1"/>'
-        f'<text x="860" y="157" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#e2e8f0">AGENTS.md (Tier 2 Router SSOT)</text>'
-        f'<text x="860" y="174" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">{_esc("<=500 tok · CLAUDE.md -> AGENTS.md")}</text>'
+        f'<text x="860" y="157" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#e2e8f0">AGENTS.md (Standalone SSOT)</text>'
+        f'<text x="860" y="174" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">{_esc("500/800 proxy tok · 0 os-run refs")}</text>'
         '<rect x="848" y="194" width="298" height="46" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
-        f'<text x="860" y="213" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#e2e8f0">INVARIANTS.md + .envrc</text>'
-        f'<text x="860" y="230" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">OS_WORKTREE_STATE + OS_SESSION_ID</text>'
+        f'<text x="860" y="213" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#e2e8f0">os-init-project --adopt (0B)</text>'
+        f'<text x="860" y="230" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">writes ONLY host policy.toml</text>'
         '<rect x="848" y="250" width="298" height="46" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
-        f'<text x="860" y="269" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#e2e8f0">.git/hooks/pre-commit</text>'
-        f'<text x="860" y="286" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">check-router-budget + os-render-docs</text>'
+        f'<text x="860" y="269" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#e2e8f0">opt --install-hook (pre-commit)</text>'
+        f'<text x="860" y="286" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">git show :AGENTS.md | budget</text>'
         '<rect x="848" y="306" width="298" height="46" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
-        f'<text x="860" y="325" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#e2e8f0">{_esc("tests & build targets")}</text>'
-        f'<text x="860" y="342" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">{_esc("Executed via os-run <cmd>")}</text>'
+        f'<text x="860" y="325" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#e2e8f0">{_esc("pre-commit.user Fallback")}</text>'
+        f'<text x="860" y="342" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">{_esc("warn if absent · preserve user rc")}</text>'
         '<rect x="848" y="362" width="298" height="46" rx="5" fill="#0a1222" stroke="#34d399" stroke-width="1.1"/>'
-        f'<text x="860" y="381" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#34d399">/tmp/os-curate-YYYYMMDD</text>'
-        f'<text x="860" y="398" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">Isolated git worktree (always pruned)</text>'
+        f'<text x="860" y="381" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#34d399">/tmp/os-curate-YYYYMMDD</text>'
+        f'<text x="860" y="398" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">stack-branched AST / proposals</text>'
         '<rect x="848" y="418" width="298" height="46" rx="5" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
-        f'<text x="860" y="437" font-family="{MONO_FONT}" font-size="10.5" font-weight="600" fill="#e2e8f0">{_esc("curate/* -> Morning PR Gate")}</text>'
-        f'<text x="860" y="454" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">os-review status | diff | apply</text>'
+        f'<text x="860" y="437" font-family="{MONO_FONT}" font-size="10.2" font-weight="600" fill="#e2e8f0">{_esc("curate/* -> Morning PR Gate")}</text>'
+        f'<text x="860" y="454" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">os-review apply -> rules/index.md</text>'
         '<rect x="825" y="156" width="14" height="14" fill="#070b14" stroke="#818cf8" stroke-width="1.6"/>'
         '<rect x="825" y="378" width="14" height="14" fill="#070b14" stroke="#38bdf8" stroke-width="1.6"/>'
         '<rect x="914" y="513" width="14" height="14" fill="#070b14" stroke="#34d399" stroke-width="1.6"/>'
@@ -1117,26 +1332,26 @@ def _render_svg_01_composite(inv: dict[str, Any]) -> str:
         "<g>"
         '<line x1="375" y1="163" x2="434" y2="163" stroke="#38bdf8" stroke-width="2" '
         'marker-start="url(#cmp_arr_cyan_rev)" marker-end="url(#cmp_arr_cyan)"/>'
-        f'<text x="406" y="152" text-anchor="middle" font-family="{MONO_FONT}" font-size="8.5" fill="#38bdf8">{_esc("«symlink RO»")}</text>'
+        f'<text x="406" y="152" text-anchor="middle" font-family="{MONO_FONT}" font-size="8.2" fill="#38bdf8">{_esc("«symlink+idx»")}</text>'
         '<line x1="437" y1="329" x2="378" y2="329" stroke="#fbbf24" stroke-width="2" marker-end="url(#cmp_arr_amber)"/>'
-        f'<text x="406" y="318" text-anchor="middle" font-family="{MONO_FONT}" font-size="8.5" fill="#fbbf24">{_esc("«WAL append»")}</text>'
+        f'<text x="406" y="318" text-anchor="middle" font-family="{MONO_FONT}" font-size="8.2" fill="#fbbf24">{_esc("«redact+WAL»")}</text>'
         '<line x1="763" y1="163" x2="822" y2="163" stroke="#818cf8" stroke-width="2" marker-end="url(#cmp_arr_indigo)"/>'
-        f'<text x="794" y="152" text-anchor="middle" font-family="{MONO_FONT}" font-size="8.5" fill="#818cf8">{_esc("«load <=500t»")}</text>'
+        f'<text x="794" y="152" text-anchor="middle" font-family="{MONO_FONT}" font-size="8.2" fill="#818cf8">{_esc("«--adopt 0B»")}</text>'
         '<line x1="766" y1="385" x2="822" y2="385" stroke="#38bdf8" stroke-width="2" '
         'marker-start="url(#cmp_arr_cyan_rev)" marker-end="url(#cmp_arr_cyan)"/>'
-        f'<text x="794" y="374" text-anchor="middle" font-family="{MONO_FONT}" font-size="8.5" fill="#38bdf8">{_esc("«exec & tee»")}</text>'
+        f'<text x="794" y="374" text-anchor="middle" font-family="{MONO_FONT}" font-size="8.2" fill="#38bdf8">{_esc("«exec/dedup»")}</text>'
         '<path d="M 921 527 L 921 552 L 260 552 L 260 523" fill="none" stroke="#34d399" stroke-width="1.8" '
         'stroke-dasharray="6,4" marker-end="url(#cmp_arr_emerald)"/>'
-        f'<text x="590" y="547" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#34d399">'
-        f'{_esc("«worktree isolation»  /tmp/os-curate -> curate/* -> main PR merge")}'
+        f'<text x="590" y="547" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#34d399">'
+        f'{_esc("«worktree isolation»  /tmp/os-curate -> AST / proposals -> rules/index.md -> main")}'
         "</text>"
         '<path d="M 203 527 L 203 576 L 1069 576 L 1069 530" fill="none" stroke="#fb7185" stroke-width="1.8" '
         'marker-end="url(#cmp_arr_rose)"/>'
-        f'<text x="636" y="571" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#fb7185">'
-        f'{_esc("«enforce hard gate»  AST detectors + check-router-budget (pre-commit)")}'
+        f'<text x="636" y="571" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#fb7185">'
+        f'{_esc("«enforce hard gate»  AST detectors + staged-blob check-router-budget (500/800 proxy tok)")}'
         "</text>"
         f'<text x="38" y="596" font-family="{MONO_FONT}" font-size="9.5" fill="#64748b">'
-        f'{_esc("UML 2.5 Composite Structure  |  □ Boundary Port  |  ─── Assembly  |  - - -> Isolated Worktree Flow")}'
+        f'{_esc("UML 2.5 Composite Structure  |  □ Boundary Port  |  ─── Assembly  |  - - -> Stack-Branched Worktree Flow")}'
         "</text>"
         "</g>"
     )
@@ -1151,17 +1366,17 @@ def _render_svg_02_activity(inv: dict[str, Any]) -> str:
             1200,
             680,
             "act",
-            "DaySessionControl_And_NightlyTwoStageFunnel",
+            "DaySession_Capture_And_NightlyCuration",
             badge,
-            pentagon_w=424,
+            pentagon_w=416,
         )
     ]
 
     lanes = [
         (68, 134, "1. Developer", "통제자", "#38bdf8", "#0b1628"),
-        (202, 138, "2. 4-Agent CLI", "(Day Hot Path)", "#818cf8", "#0e1428"),
-        (340, 138, "3. Tier 2 Workspace", "& SQLite WAL", "#fbbf24", "#121726"),
-        (478, 172, "4. Nightly Batch Daemon", "(/tmp Worktree)", "#34d399", "#0b1b1d"),
+        (202, 138, "2. 4-Agent CLI", "(Passive / os-run)", "#818cf8", "#0e1428"),
+        (340, 138, "3. Host Policy & WAL", "policy.toml + redact()", "#fbbf24", "#121726"),
+        (478, 172, "4. Nightly Batch Daemon", "(Stack-Branched /tmp)", "#34d399", "#0b1b1d"),
     ]
     for ly, lh, l1, l2, accent, fill in lanes:
         parts.append(
@@ -1172,7 +1387,7 @@ def _render_svg_02_activity(inv: dict[str, Any]) -> str:
             f'<text x="116" y="{ly + lh / 2 - 5:.1f}" text-anchor="middle" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="{accent}">'
             f"{_esc(l1)}"
             "</text>"
-            f'<text x="116" y="{ly + lh / 2 + 13:.1f}" text-anchor="middle" font-family="{MONO_FONT}" font-size="10" fill="#94a3b8">'
+            f'<text x="116" y="{ly + lh / 2 + 13:.1f}" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">'
             f"{_esc(l2)}"
             "</text>"
             "</g>"
@@ -1184,7 +1399,7 @@ def _render_svg_02_activity(inv: dict[str, Any]) -> str:
         '<circle cx="234" cy="135" r="10" fill="#38bdf8"/>'
         '<rect x="266" y="106" width="164" height="58" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/>'
         f'<text x="348" y="130" text-anchor="middle" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#e2e8f0">⑤ Research</text>'
-        f'<text x="348" y="149" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">05-research-fact</text>'
+        f'<text x="348" y="149" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">05-research + index.md</text>'
         '<rect x="464" y="106" width="184" height="58" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/>'
         f'<text x="556" y="130" text-anchor="middle" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#e2e8f0">{_esc("① Plan & ② Test 승인")}</text>'
         f'<text x="556" y="149" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">01-plan-gate + 02-test-first</text>'
@@ -1202,13 +1417,13 @@ def _render_svg_02_activity(inv: dict[str, Any]) -> str:
         "<g>"
         '<rect x="464" y="242" width="184" height="58" rx="12" fill="#0f172a" stroke="#818cf8" stroke-width="1.5"/>'
         f'<text x="556" y="266" text-anchor="middle" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#e2e8f0">{_esc("③ 소단위 구현 (<200줄)")}</text>'
-        f'<text x="556" y="285" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">03-atomic-impl + os-run</text>'
+        f'<text x="556" y="285" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">03-atomic + rules/index.md</text>'
         '<polygon points="736,245 766,271 736,297 706,271" fill="#0f172a" stroke="#fbbf24" stroke-width="1.8"/>'
         f'<text x="736" y="275" text-anchor="middle" font-family="{MONO_FONT}" font-size="10" font-weight="700" fill="#fbbf24">Gate?</text>'
-        f'<text x="736" y="236" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#fbbf24">os-run / Gate 통과?</text>'
+        f'<text x="736" y="236" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#fbbf24">Gate / policy 통과?</text>'
         '<rect x="234" y="248" width="196" height="46" rx="8" fill="#0a1222" stroke="#1e293b" stroke-width="1.1"/>'
-        f'<text x="332" y="268" text-anchor="middle" font-family="{MONO_FONT}" font-size="10" fill="#818cf8">{_esc("AGENTS.md (<=500 tok)")}</text>'
-        f'<text x="332" y="284" text-anchor="middle" font-family="{MONO_FONT}" font-size="9" fill="#94a3b8">claude | codex | omp | agy</text>'
+        f'<text x="332" y="268" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.8" fill="#818cf8">{_esc("AGENTS.md (500/800 proxy)")}</text>'
+        f'<text x="332" y="284" text-anchor="middle" font-family="{MONO_FONT}" font-size="8.8" fill="#94a3b8">claude/omp | codex/agy os-run</text>'
         "</g>"
     )
 
@@ -1216,14 +1431,14 @@ def _render_svg_02_activity(inv: dict[str, Any]) -> str:
     parts.append(
         "<g>"
         '<rect x="464" y="380" width="210" height="58" rx="12" fill="#0f172a" stroke="#fb7185" stroke-width="1.5"/>'
-        f'<text x="569" y="404" text-anchor="middle" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#fb7185">events.db Async 기록</text>'
-        f'<text x="569" y="423" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">os-capture · WAL ~25ms · exit 0</text>'
+        f'<text x="569" y="404" text-anchor="middle" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#fb7185">policy.toml + redact()</text>'
+        f'<text x="569" y="423" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">skip daemon · mask · exit 0</text>'
         '<rect x="708" y="380" width="212" height="58" rx="12" fill="#0f172a" stroke="#fbbf24" stroke-width="1.5"/>'
-        f'<text x="814" y="404" text-anchor="middle" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#fbbf24">90d Dedup Fingerprint</text>'
-        f'<text x="814" y="423" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">(session_id, git_branch) 집계</text>'
+        f'<text x="814" y="404" text-anchor="middle" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#fbbf24">90d Dedup + project_id</text>'
+        f'<text x="814" y="423" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">git-common-dir + (sess, branch)</text>'
         '<rect x="954" y="380" width="198" height="58" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-width="1.3"/>'
-        f'<text x="1053" y="404" text-anchor="middle" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#38bdf8">{_esc("Pre-commit & Metrics")}</text>'
-        f'<text x="1053" y="423" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">router-budget + live_metrics.js</text>'
+        f'<text x="1053" y="404" text-anchor="middle" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#38bdf8">{_esc("Staged Hook & Live")}</text>'
+        f'<text x="1053" y="423" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">git show :AGENTS.md + metrics</text>'
         "</g>"
     )
 
@@ -1247,11 +1462,11 @@ def _render_svg_02_activity(inv: dict[str, Any]) -> str:
         f'<text x="663" y="543" text-anchor="middle" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#e2e8f0">/tmp Worktree 생성</text>'
         f'<text x="663" y="562" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">curate/YYYY-MM-DD</text>'
         '<rect x="774" y="519" width="194" height="58" rx="12" fill="#0f172a" stroke="#818cf8" stroke-width="1.5"/>'
-        f'<text x="871" y="543" text-anchor="middle" font-family="{SANS_FONT}" font-size="11" font-weight="700" fill="#e2e8f0">ssotize / AutoFA / docs</text>'
-        f'<text x="871" y="562" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">os-render-docs --stage</text>'
+        f'<text x="871" y="543" text-anchor="middle" font-family="{SANS_FONT}" font-size="11" font-weight="700" fill="#e2e8f0">AST / proposals / docs</text>'
+        f'<text x="871" y="562" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">stack-branched + index.md</text>'
         '<rect x="998" y="519" width="134" height="58" rx="12" fill="#0f172a" stroke="#34d399" stroke-width="1.5"/>'
         f'<text x="1065" y="543" text-anchor="middle" font-family="{SANS_FONT}" font-size="11" font-weight="700" fill="#34d399">{_esc("Draft PR & 병합")}</text>'
-        f'<text x="1065" y="562" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#94a3b8">os-review apply</text>'
+        f'<text x="1065" y="562" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.2" fill="#94a3b8">os-review apply + index</text>'
         '<circle cx="1152" cy="548" r="10" fill="none" stroke="#34d399" stroke-width="1.6"/>'
         '<circle cx="1152" cy="548" r="5.5" fill="#34d399"/>'
         "</g>"
@@ -1269,7 +1484,7 @@ def _render_svg_02_activity(inv: dict[str, Any]) -> str:
         '<line x1="948" y1="135" x2="980" y2="135" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#act_arr_cyan)"/>'
         '<line x1="1068" y1="164" x2="1068" y2="376" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#act_arr_cyan)"/>'
         '<path d="M 736 297 L 736 358 L 569 358 L 569 376" fill="none" stroke="#fb7185" stroke-width="1.8" marker-end="url(#act_arr_rose)"/>'
-        f'<text x="664" y="352" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#fb7185">[FAIL] async log</text>'
+        f'<text x="664" y="352" text-anchor="middle" font-family="{MONO_FONT}" font-size="9.5" fill="#fb7185">[FAIL] redact + log</text>'
         '<path d="M 464 409 L 444 409 L 444 271 L 460 271" fill="none" stroke="#fb7185" stroke-width="1.6" '
         'stroke-dasharray="5,3" marker-end="url(#act_arr_rose)"/>'
         f'<text x="438" y="346" text-anchor="end" font-family="{MONO_FONT}" font-size="9" fill="#fb7185">fix loop</text>'
@@ -1312,7 +1527,7 @@ def _svg_state_box(
     cy = y + 61
     for line in lines:
         parts.append(
-            f'<text x="{x + 12}" y="{cy}" font-family="{MONO_FONT}" font-size="10" fill="#cbd5e1">{_esc(line)}</text>'
+            f'<text x="{x + 12}" y="{cy}" font-family="{MONO_FONT}" font-size="9.5" fill="#cbd5e1">{_esc(line)}</text>'
         )
         cy += 19
     parts.append("</g>")
@@ -1327,9 +1542,9 @@ def _render_svg_03_state_machine(inv: dict[str, Any]) -> str:
             1200,
             560,
             "stm",
-            "RulePromotion_90dDedup_And_DocRotGC",
+            "RulePromotion_90dDedup_And_Proposals",
             badge,
-            pentagon_w=372,
+            pentagon_w=390,
         )
     ]
 
@@ -1347,14 +1562,14 @@ def _render_svg_03_state_machine(inv: dict[str, Any]) -> str:
             248,
             152,
             "RawEventCaptured",
-            "(SQLite WAL · state/events.db)",
+            "(policy.toml · redact() · events.db)",
             "#38bdf8",
             "#0f2338",
             [
-                "entry / normalize_fingerprint()",
+                "entry / redact() + project_id()",
                 "do / dedup(session_id, git_branch)",
-                "do / 90d sliding window count",
-                "exit / evaluate promotion guards",
+                "do / 90d project_spread window",
+                "exit / evaluate stack & spread",
             ],
         )
     )
@@ -1394,14 +1609,14 @@ def _render_svg_03_state_machine(inv: dict[str, Any]) -> str:
             296,
             136,
             "SoftRuleStaged",
-            "(global/rules/auto-*.md · Soft Rule)",
+            "(auto-*.md + global/rules/index.md)",
             "#818cf8",
             "#181c3a",
             [
-                "entry / Bad/Good 스니펫 + delete_cond",
+                "entry / scope + Bad/Good + delete_cond",
                 "do / paperthin ssotize 중복 단일화",
                 "do / stage PR on curate/* branch",
-                "exit / os-review apply -> promoted",
+                "exit / os-review -> rebuild index.md",
             ],
         )
     )
@@ -1420,7 +1635,7 @@ def _render_svg_03_state_machine(inv: dict[str, Any]) -> str:
                 "entry / match pkg/path delete_cond",
                 "do / 노후 제약 자동 삭제",
                 "do / 추론 자유도 복구",
-                "exit / prune rule_registry + PR",
+                "exit / prune registry + index.md",
             ],
         )
     )
@@ -1439,15 +1654,15 @@ def _render_svg_03_state_machine(inv: dict[str, Any]) -> str:
             384,
             352,
             136,
-            "HardGateSynthesized",
-            "(gates/detectors/auto_*.py · Deterministic AST)",
+            "HardGateOrProposal",
+            "(Stack-Branched: AST .py | proposals/*.md)",
             "#34d399",
             "#0d2621",
             [
-                "entry / NVIDIA AutoFA Python Detector 생성",
-                "do / 기존 마크다운 Soft Rule 자동 삭제",
-                "do / enforce AST detector in pre-commit",
-                "exit / rule_registry(tier_type='hard_gate')",
+                "entry / Python -> gates/detectors/auto_*.py",
+                "do / Non-Py -> gates/proposals/<id>-<slug>.md",
+                "do / retire superseded Python Soft Rule",
+                "exit / rule_registry + pre-commit / PR spec",
             ],
         )
     )
@@ -1456,12 +1671,12 @@ def _render_svg_03_state_machine(inv: dict[str, Any]) -> str:
         "<g>"
         '<rect x="876" y="388" width="286" height="128" rx="10" fill="#0b1324" stroke="#1e293b" stroke-width="1.3"/>'
         f'<text x="892" y="411" font-family="{SANS_FONT}" font-size="11.5" font-weight="700" fill="#38bdf8">'
-        f'{_esc("90d Promotion & Zero-Rot Invariants")}'
+        f'{_esc("v2.6 Zero-Lock-In & Proxy Invariants")}'
         "</text>"
-        f'<text x="892" y="434" font-family="{MONO_FONT}" font-size="9.5" fill="#cbd5e1">• 1 session+branch = max 1 hit</text>'
-        f'<text x="892" y="454" font-family="{MONO_FONT}" font-size="9.5" fill="#cbd5e1">• Hard Gate deletes superseded .md</text>'
-        f'<text x="892" y="474" font-family="{MONO_FONT}" font-size="9.5" fill="#cbd5e1">• delete_cond auto-frees LLM tokens</text>'
-        f'<text x="892" y="494" font-family="{MONO_FONT}" font-size="9.5" fill="#34d399">{_esc("• Router locked <= 500 tok (0 code)")}</text>'
+        f'<text x="892" y="434" font-family="{MONO_FONT}" font-size="9.5" fill="#cbd5e1">• redact() + policy.toml pre-DB</text>'
+        f'<text x="892" y="454" font-family="{MONO_FONT}" font-size="9.5" fill="#cbd5e1">• project_id unifies worktrees</text>'
+        f'<text x="892" y="474" font-family="{MONO_FONT}" font-size="9.5" fill="#cbd5e1">• Stack: Python AST / proposals</text>'
+        f'<text x="892" y="494" font-family="{MONO_FONT}" font-size="9.5" fill="#34d399">{_esc("• --adopt (0B) · 500/800 proxy tok")}</text>'
         "</g>"
     )
 
@@ -1517,6 +1732,12 @@ def _safe_inline_json(obj: Any) -> str:
 
 def _inline_uml_cmp_svg(inv: dict[str, Any]) -> str:
     c = inv["counts"]
+    r_tok = c["router_tokens"]
+    r_warn = c.get("router_warn_limit", DEFAULT_ROUTER_WARN_LIMIT)
+    r_hard = c.get("router_hard_limit", c.get("router_limit", DEFAULT_ROUTER_HARD_LIMIT))
+    n_props = c.get("proposals", 0)
+    n_tests = c.get("tests", 0)
+    n_idx = c.get("rules_index_entries", 0)
     return f"""<svg class="uml-svg" viewBox="0 0 1160 520" role="img" aria-label="UML 2.5 Composite Structure">
   <defs>
     <marker id="d_arr_c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L9 5 L0 9z" fill="#38bdf8"/></marker>
@@ -1528,43 +1749,53 @@ def _inline_uml_cmp_svg(inv: dict[str, Any]) -> str:
   </defs>
   <rect x="8" y="8" width="1144" height="504" rx="10" fill="none" stroke="#1e293b" stroke-width="1.4"/>
   <polygon points="8,8 370,8 370,28 356,42 8,42" fill="#111c33" stroke="#38bdf8" stroke-width="1.2"/>
-  <text x="20" y="29" class="mono" font-size="11.5" fill="#e2e8f0"><tspan fill="#38bdf8" font-weight="700">cmp</tspan> PersonalEngineeringOS_v25_StaticBinding</text>
+  <text x="20" y="29" class="mono" font-size="11.5" fill="#e2e8f0"><tspan fill="#38bdf8" font-weight="700">cmp</tspan> PersonalEngineeringOS_v26_ZeroLockIn</text>
 
   <rect x="24" y="60" width="320" height="364" rx="8" fill="#0d1526" stroke="#38bdf8" stroke-width="1.5"/>
-  <text x="184" y="80" text-anchor="middle" class="mono" font-size="10" fill="#38bdf8">&laquo;system&raquo;</text>
-  <text x="184" y="98" text-anchor="middle" font-size="13" font-weight="700" fill="#e2e8f0">Tier 1: ~/my-engineering-os</text>
+  <text x="184" y="79" text-anchor="middle" class="mono" font-size="10" fill="#38bdf8">&laquo;system&raquo;</text>
+  <text x="184" y="96" text-anchor="middle" font-size="12.5" font-weight="700" fill="#e2e8f0">Tier 1: Host &amp; ~/my-engineering-os</text>
   <g class="uml-node" data-node-id="cmp-rules">
-    <rect x="38" y="112" width="292" height="44" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
-    <text x="50" y="131" class="mono" font-size="10.5" fill="#e2e8f0">rules : global/rules/*.md [{c['rules']}]</text>
-    <text x="50" y="147" class="mono" font-size="9.5" fill="#94a3b8">Bad/Good + delete_cond</text>
+    <rect x="38" y="108" width="292" height="41" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
+    <text x="50" y="125" class="mono" font-size="10" fill="#e2e8f0">rules [{c['rules']}] + rules/index.md [{n_idx}]</text>
+    <text x="50" y="141" class="mono" font-size="9" fill="#94a3b8">On-demand retrieval (&lt;=25 / &lt;=350t)</text>
+  </g>
+  <g class="uml-node" data-node-id="cmp-policy">
+    <rect x="38" y="156" width="292" height="41" rx="6" fill="#0a1222" stroke="#38bdf8" stroke-width="1.2"/>
+    <text x="50" y="173" class="mono" font-size="10" fill="#38bdf8">policy.toml (Host-Only Authority)</text>
+    <text x="50" y="189" class="mono" font-size="9" fill="#94a3b8">exclusions · 500/800/1200 · --adopt</text>
   </g>
   <g class="uml-node" data-node-id="cmp-skills">
-    <rect x="38" y="164" width="292" height="44" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
-    <text x="50" y="183" class="mono" font-size="10.5" fill="#e2e8f0">skills : global/skills/* [{c['skills']}]</text>
-    <text x="50" y="199" class="mono" font-size="9.5" fill="#94a3b8">01-plan-gate .. 09-os-capture</text>
+    <rect x="38" y="204" width="292" height="41" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
+    <text x="50" y="221" class="mono" font-size="10" fill="#e2e8f0">skills : global/skills/* [{c['skills']}]</text>
+    <text x="50" y="237" class="mono" font-size="9" fill="#94a3b8">01-plan-gate .. 09-os-capture</text>
   </g>
   <g class="uml-node" data-node-id="cmp-ledger">
-    <rect x="38" y="216" width="292" height="44" rx="6" fill="#0a1222" stroke="#fbbf24" stroke-width="1.2"/>
-    <text x="50" y="235" class="mono" font-size="10.5" fill="#fbbf24">ledger : state/schema.sql (WAL)</text>
-    <text x="50" y="251" class="mono" font-size="9.5" fill="#94a3b8">events + v_promotion_candidates</text>
+    <rect x="38" y="252" width="292" height="41" rx="6" fill="#0a1222" stroke="#fbbf24" stroke-width="1.2"/>
+    <text x="50" y="269" class="mono" font-size="10" fill="#fbbf24">ledger : state/schema.sql (WAL)</text>
+    <text x="50" y="285" class="mono" font-size="9" fill="#94a3b8">redact() + project_id + spread</text>
   </g>
   <g class="uml-node" data-node-id="cmp-renderer">
-    <rect x="38" y="268" width="292" height="44" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
-    <text x="50" y="287" class="mono" font-size="10.5" fill="#e2e8f0">renderer : bin/os-render-docs</text>
-    <text x="50" y="303" class="mono" font-size="9.5" fill="#94a3b8">SVG + Dashboard HTML + README</text>
+    <rect x="38" y="300" width="292" height="41" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
+    <text x="50" y="317" class="mono" font-size="10" fill="#e2e8f0">renderer : os-render-docs [{n_tests} tests]</text>
+    <text x="50" y="333" class="mono" font-size="9" fill="#94a3b8">SVG + Dashboard HTML + README</text>
   </g>
   <g class="uml-node" data-node-id="cmp-gates">
-    <rect x="38" y="320" width="292" height="44" rx="6" fill="#0a1222" stroke="#34d399" stroke-width="1.2"/>
-    <text x="50" y="339" class="mono" font-size="10.5" fill="#34d399">gates : gates/detectors/*.py [{c['gates']}]</text>
-    <text x="50" y="355" class="mono" font-size="9.5" fill="#94a3b8">AST layer boundary + AutoFA</text>
+    <rect x="38" y="348" width="142" height="44" rx="6" fill="#0a1222" stroke="#34d399" stroke-width="1.2"/>
+    <text x="48" y="366" class="mono" font-size="9.5" fill="#34d399">AST [{c['gates']}]</text>
+    <text x="48" y="382" class="mono" font-size="8.8" fill="#94a3b8">detectors/*.py</text>
+  </g>
+  <g class="uml-node" data-node-id="cmp-proposals">
+    <rect x="188" y="348" width="142" height="44" rx="6" fill="#0a1222" stroke="#818cf8" stroke-width="1.2"/>
+    <text x="198" y="366" class="mono" font-size="9.5" fill="#818cf8">Proposals [{n_props}]</text>
+    <text x="198" y="382" class="mono" font-size="8.8" fill="#94a3b8">proposals/*.md</text>
   </g>
   <g class="uml-node" data-node-id="cmp-port-symlink">
-    <rect x="337" y="130" width="14" height="14" fill="#070b14" stroke="#38bdf8" stroke-width="1.6"/>
-    <text x="330" y="124" text-anchor="end" class="mono" font-size="9" fill="#38bdf8">p_symlink</text>
+    <rect x="337" y="122" width="14" height="14" fill="#070b14" stroke="#38bdf8" stroke-width="1.6"/>
+    <text x="330" y="116" text-anchor="end" class="mono" font-size="9" fill="#38bdf8">p_symlink</text>
   </g>
   <g class="uml-node" data-node-id="cmp-port-wal">
-    <rect x="337" y="232" width="14" height="14" fill="#070b14" stroke="#fbbf24" stroke-width="1.6"/>
-    <text x="330" y="226" text-anchor="end" class="mono" font-size="9" fill="#fbbf24">p_wal_append</text>
+    <rect x="337" y="266" width="14" height="14" fill="#070b14" stroke="#fbbf24" stroke-width="1.6"/>
+    <text x="330" y="260" text-anchor="end" class="mono" font-size="9" fill="#fbbf24">p_wal_append</text>
   </g>
   <g class="uml-node" data-node-id="cmp-port-gate">
     <rect x="177" y="417" width="14" height="14" fill="#070b14" stroke="#fb7185" stroke-width="1.6"/>
@@ -1577,34 +1808,34 @@ def _inline_uml_cmp_svg(inv: dict[str, Any]) -> str:
   <text x="580" y="106" text-anchor="middle" class="mono" font-size="9" fill="#cbd5e1">(claude | codex | omp | agy)</text>
   <g class="uml-node" data-node-id="cmp-sync">
     <rect x="438" y="112" width="284" height="44" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
-    <text x="450" y="131" class="mono" font-size="10.5" fill="#38bdf8">os-sync-agents (4-Agent Symlink)</text>
-    <text x="450" y="147" class="mono" font-size="9.5" fill="#94a3b8">claude · codex · omp · agy</text>
+    <text x="450" y="131" class="mono" font-size="10.2" fill="#38bdf8">os-sync-agents (+ policy + index)</text>
+    <text x="450" y="147" class="mono" font-size="9.2" fill="#94a3b8">global-base + rules-index.md</text>
   </g>
   <g class="uml-node" data-node-id="cmp-omp">
     <rect x="438" y="164" width="284" height="44" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
-    <text x="450" y="183" class="mono" font-size="10.5" fill="#34d399">adapters/oh-my-pi/os-capture-ext.ts</text>
-    <text x="450" y="199" class="mono" font-size="9.5" fill="#94a3b8">tool_result + tool_execution_end</text>
+    <text x="450" y="183" class="mono" font-size="10.2" fill="#34d399">adapters/oh-my-pi/os-capture-ext.ts</text>
+    <text x="450" y="199" class="mono" font-size="9.2" fill="#94a3b8">skip OS_RUN_ACTIVE / BOT_DAEMON</text>
   </g>
   <g class="uml-node" data-node-id="cmp-capture">
     <rect x="438" y="216" width="284" height="44" rx="6" fill="#0a1222" stroke="#fbbf24" stroke-width="1.2"/>
-    <text x="450" y="235" class="mono" font-size="10.5" fill="#fbbf24">bin/os-capture (Fail-Open Sink)</text>
-    <text x="450" y="251" class="mono" font-size="9.5" fill="#94a3b8">always exit 0 · normalize_fingerprint</text>
+    <text x="450" y="235" class="mono" font-size="10.2" fill="#fbbf24">bin/os-capture (Fail-Open Sink)</text>
+    <text x="450" y="251" class="mono" font-size="9.2" fill="#94a3b8">redact() + project_id + exit 0</text>
   </g>
   <g class="uml-node" data-node-id="cmp-osrun">
     <rect x="438" y="268" width="284" height="44" rx="6" fill="#0a1222" stroke="#38bdf8" stroke-width="1.2"/>
-    <text x="450" y="287" class="mono" font-size="10.5" fill="#38bdf8">bin/os-run (Real-Time Tee Wrapper)</text>
-    <text x="450" y="303" class="mono" font-size="9.5" fill="#94a3b8">preserve exact rc · record on rc!=0</text>
+    <text x="450" y="287" class="mono" font-size="10.2" fill="#38bdf8">bin/os-run (OS_RUN_ACTIVE=1)</text>
+    <text x="450" y="303" class="mono" font-size="9.2" fill="#94a3b8">policy.toml filter + exact rc</text>
   </g>
   <g class="uml-node" data-node-id="cmp-common">
     <rect x="438" y="320" width="284" height="44" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
-    <text x="450" y="339" class="mono" font-size="10.5" fill="#e2e8f0">lib/common.py (Stdlib Core)</text>
-    <text x="450" y="355" class="mono" font-size="9.5" fill="#94a3b8">WAL/TRUNCATE · detect_agent/os</text>
+    <text x="450" y="339" class="mono" font-size="10.2" fill="#e2e8f0">lib/common.py (Stdlib Core)</text>
+    <text x="450" y="355" class="mono" font-size="9.2" fill="#94a3b8">policy · redact · proxy-v2 · WAL</text>
   </g>
-  <rect x="417" y="130" width="14" height="14" fill="#070b14" stroke="#38bdf8" stroke-width="1.6"/>
-  <rect x="417" y="232" width="14" height="14" fill="#070b14" stroke="#fbbf24" stroke-width="1.6"/>
+  <rect x="417" y="122" width="14" height="14" fill="#070b14" stroke="#38bdf8" stroke-width="1.6"/>
+  <rect x="417" y="266" width="14" height="14" fill="#070b14" stroke="#fbbf24" stroke-width="1.6"/>
   <g class="uml-node" data-node-id="cmp-port-router">
-    <rect x="729" y="130" width="14" height="14" fill="#070b14" stroke="#818cf8" stroke-width="1.6"/>
-    <text x="722" y="124" text-anchor="end" class="mono" font-size="9" fill="#818cf8">p_router</text>
+    <rect x="729" y="122" width="14" height="14" fill="#070b14" stroke="#818cf8" stroke-width="1.6"/>
+    <text x="722" y="116" text-anchor="end" class="mono" font-size="9" fill="#818cf8">p_router</text>
   </g>
   <g class="uml-node" data-node-id="cmp-port-osrun">
     <rect x="729" y="284" width="14" height="14" fill="#070b14" stroke="#38bdf8" stroke-width="1.6"/>
@@ -1613,33 +1844,33 @@ def _inline_uml_cmp_svg(inv: dict[str, Any]) -> str:
 
   <rect x="816" y="60" width="320" height="364" rx="8" fill="#0d1526" stroke="#34d399" stroke-width="1.5"/>
   <text x="976" y="80" text-anchor="middle" class="mono" font-size="10" fill="#34d399">&laquo;system&raquo;</text>
-  <text x="976" y="98" text-anchor="middle" font-size="12" font-weight="700" fill="#e2e8f0">Tier 2: Project &amp; Curation Worktree</text>
+  <text x="976" y="98" text-anchor="middle" font-size="12" font-weight="700" fill="#e2e8f0">Tier 2: Standalone &amp; Curation WT</text>
   <g class="uml-node" data-node-id="cmp-router">
     <rect x="830" y="112" width="292" height="44" rx="6" fill="#0a1222" stroke="#818cf8" stroke-width="1.2"/>
-    <text x="842" y="131" class="mono" font-size="10.5" fill="#e2e8f0">templates/AGENTS.router.md ({c['router_tokens']}/500t)</text>
-    <text x="842" y="147" class="mono" font-size="9.5" fill="#94a3b8">CLAUDE.md -&gt; AGENTS.md symlink</text>
+    <text x="842" y="131" class="mono" font-size="10.2" fill="#e2e8f0">AGENTS.router.md ({r_tok}t · {r_warn}/{r_hard})</text>
+    <text x="842" y="147" class="mono" font-size="9.2" fill="#94a3b8">standalone · 0 os-run · 0 fenced</text>
   </g>
   <g class="uml-node" data-node-id="cmp-invariants">
     <rect x="830" y="164" width="292" height="44" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
-    <text x="842" y="183" class="mono" font-size="10.5" fill="#e2e8f0">templates/INVARIANTS.template.md</text>
-    <text x="842" y="199" class="mono" font-size="9.5" fill="#94a3b8">Project invariants + .envrc</text>
+    <text x="842" y="183" class="mono" font-size="10.2" fill="#e2e8f0">templates/INVARIANTS.template.md</text>
+    <text x="842" y="199" class="mono" font-size="9.2" fill="#94a3b8">standalone contract + opt .envrc</text>
   </g>
   <g class="uml-node" data-node-id="cmp-init">
     <rect x="830" y="216" width="292" height="44" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
-    <text x="842" y="235" class="mono" font-size="10.5" fill="#e2e8f0">bin/os-init-project</text>
-    <text x="842" y="251" class="mono" font-size="9.5" fill="#94a3b8">Router + pre-commit hook bootstrap</text>
+    <text x="842" y="235" class="mono" font-size="10.2" fill="#e2e8f0">os-init-project --adopt (0B)</text>
+    <text x="842" y="251" class="mono" font-size="9.2" fill="#94a3b8">policy.toml + opt staged hook</text>
   </g>
   <g class="uml-node" data-node-id="cmp-curate">
     <rect x="830" y="268" width="292" height="44" rx="6" fill="#0a1222" stroke="#34d399" stroke-width="1.2"/>
-    <text x="842" y="287" class="mono" font-size="10.5" fill="#34d399">bin/os-curate (/tmp Worktree)</text>
-    <text x="842" y="303" class="mono" font-size="9.5" fill="#94a3b8">Stage 1 0-tok -&gt; Stage 2 ssotize/AutoFA</text>
+    <text x="842" y="287" class="mono" font-size="10.2" fill="#34d399">bin/os-curate (/tmp Worktree)</text>
+    <text x="842" y="303" class="mono" font-size="9.2" fill="#94a3b8">Python AST | Non-Py proposals</text>
   </g>
   <g class="uml-node" data-node-id="cmp-review">
     <rect x="830" y="320" width="292" height="44" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
-    <text x="842" y="339" class="mono" font-size="10.5" fill="#e2e8f0">bin/os-review (Morning PR Gate)</text>
-    <text x="842" y="355" class="mono" font-size="9.5" fill="#94a3b8">status | diff | apply | reject</text>
+    <text x="842" y="339" class="mono" font-size="10.2" fill="#e2e8f0">bin/os-review (Morning PR Gate)</text>
+    <text x="842" y="355" class="mono" font-size="9.2" fill="#94a3b8">apply -&gt; rebuild rules/index.md</text>
   </g>
-  <rect x="809" y="130" width="14" height="14" fill="#070b14" stroke="#818cf8" stroke-width="1.6"/>
+  <rect x="809" y="122" width="14" height="14" fill="#070b14" stroke="#818cf8" stroke-width="1.6"/>
   <rect x="809" y="284" width="14" height="14" fill="#070b14" stroke="#38bdf8" stroke-width="1.6"/>
   <g class="uml-node" data-node-id="cmp-port-wt">
     <rect x="896" y="417" width="14" height="14" fill="#070b14" stroke="#34d399" stroke-width="1.6"/>
@@ -1647,14 +1878,14 @@ def _inline_uml_cmp_svg(inv: dict[str, Any]) -> str:
   </g>
   <rect x="1046" y="417" width="14" height="14" fill="#070b14" stroke="#fb7185" stroke-width="1.6"/>
 
-  <line class="uml-flow" x1="351" y1="137" x2="414" y2="137" stroke="#38bdf8" stroke-width="2" marker-start="url(#d_arr_c_rev)" marker-end="url(#d_arr_c)"/>
-  <line class="uml-flow" x1="417" y1="239" x2="354" y2="239" stroke="#fbbf24" stroke-width="2" marker-end="url(#d_arr_a)"/>
-  <line class="uml-flow" x1="743" y1="137" x2="806" y2="137" stroke="#818cf8" stroke-width="2" marker-end="url(#d_arr_i)"/>
+  <line class="uml-flow" x1="351" y1="129" x2="414" y2="129" stroke="#38bdf8" stroke-width="2" marker-start="url(#d_arr_c_rev)" marker-end="url(#d_arr_c)"/>
+  <line class="uml-flow" x1="417" y1="273" x2="354" y2="273" stroke="#fbbf24" stroke-width="2" marker-end="url(#d_arr_a)"/>
+  <line class="uml-flow" x1="743" y1="129" x2="806" y2="129" stroke="#818cf8" stroke-width="2" marker-end="url(#d_arr_i)"/>
   <line class="uml-flow" x1="746" y1="291" x2="806" y2="291" stroke="#38bdf8" stroke-width="2" marker-start="url(#d_arr_c_rev)" marker-end="url(#d_arr_c)"/>
   <path class="uml-flow" d="M 903 431 L 903 462 L 240 462 L 240 427" fill="none" stroke="#34d399" stroke-width="1.8" stroke-dasharray="6,4" marker-end="url(#d_arr_e)"/>
-  <text x="572" y="456" text-anchor="middle" class="mono" font-size="9.5" fill="#34d399">&laquo;worktree isolation&raquo; /tmp/os-curate -&gt; curate/* -&gt; main</text>
+  <text x="572" y="456" text-anchor="middle" class="mono" font-size="9.2" fill="#34d399">&laquo;worktree isolation&raquo; /tmp/os-curate -&gt; AST / proposals -&gt; index.md -&gt; main</text>
   <path class="uml-flow" d="M 184 431 L 184 490 L 1053 490 L 1053 434" fill="none" stroke="#fb7185" stroke-width="1.8" stroke-dasharray="6,4" marker-end="url(#d_arr_r)"/>
-  <text x="618" y="484" text-anchor="middle" class="mono" font-size="9.5" fill="#fb7185">&laquo;hard gate&raquo; check_layer_boundary + check-router-budget</text>
+  <text x="618" y="484" text-anchor="middle" class="mono" font-size="9.2" fill="#fb7185">&laquo;hard gate&raquo; AST detectors + staged-blob check-router-budget (500/800 proxy tok)</text>
 </svg>"""
 
 
@@ -1669,33 +1900,33 @@ def _inline_uml_act_svg() -> str:
   </defs>
   <rect x="8" y="8" width="1144" height="544" rx="10" fill="none" stroke="#1e293b" stroke-width="1.4"/>
   <polygon points="8,8 408,8 408,28 394,42 8,42" fill="#111c33" stroke="#38bdf8" stroke-width="1.2"/>
-  <text x="20" y="29" class="mono" font-size="11.5" fill="#e2e8f0"><tspan fill="#38bdf8" font-weight="700">act</tspan> DaySessionControl_And_NightlyTwoStageFunnel</text>
+  <text x="20" y="29" class="mono" font-size="11.5" fill="#e2e8f0"><tspan fill="#38bdf8" font-weight="700">act</tspan> DaySession_Capture_And_NightlyCuration</text>
 
   <rect x="20" y="56" width="1120" height="114" fill="#0b1628" stroke="#1e293b"/><rect x="20" y="56" width="158" height="114" fill="#0f172a" stroke="#1e293b"/><text x="99" y="109" text-anchor="middle" font-size="11.5" font-weight="700" fill="#38bdf8">1. Developer</text><text x="99" y="126" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">통제자</text>
-  <rect x="20" y="170" width="1120" height="118" fill="#0e1428" stroke="#1e293b"/><rect x="20" y="170" width="158" height="118" fill="#0f172a" stroke="#1e293b"/><text x="99" y="225" text-anchor="middle" font-size="11.5" font-weight="700" fill="#818cf8">2. 4-Agent CLI</text><text x="99" y="242" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">Day Hot Path</text>
-  <rect x="20" y="288" width="1120" height="118" fill="#121726" stroke="#1e293b"/><rect x="20" y="288" width="158" height="118" fill="#0f172a" stroke="#1e293b"/><text x="99" y="343" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fbbf24">3. Tier 2 &amp; WAL</text><text x="99" y="360" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">SQLite Ledger</text>
-  <rect x="20" y="406" width="1120" height="134" fill="#0b1b1d" stroke="#1e293b"/><rect x="20" y="406" width="158" height="134" fill="#0f172a" stroke="#1e293b"/><text x="99" y="468" text-anchor="middle" font-size="11.5" font-weight="700" fill="#34d399">4. Nightly Batch</text><text x="99" y="485" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">/tmp Worktree</text>
+  <rect x="20" y="170" width="1120" height="118" fill="#0e1428" stroke="#1e293b"/><rect x="20" y="170" width="158" height="118" fill="#0f172a" stroke="#1e293b"/><text x="99" y="225" text-anchor="middle" font-size="11.5" font-weight="700" fill="#818cf8">2. 4-Agent CLI</text><text x="99" y="242" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">Passive / os-run</text>
+  <rect x="20" y="288" width="1120" height="118" fill="#121726" stroke="#1e293b"/><rect x="20" y="288" width="158" height="118" fill="#0f172a" stroke="#1e293b"/><text x="99" y="343" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fbbf24">3. Policy &amp; WAL</text><text x="99" y="360" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">policy.toml + redact</text>
+  <rect x="20" y="406" width="1120" height="134" fill="#0b1b1d" stroke="#1e293b"/><rect x="20" y="406" width="158" height="134" fill="#0f172a" stroke="#1e293b"/><text x="99" y="468" text-anchor="middle" font-size="11.5" font-weight="700" fill="#34d399">4. Nightly Batch</text><text x="99" y="485" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">Stack-Branched /tmp</text>
 
   <circle cx="204" cy="113" r="9" fill="#38bdf8"/>
-  <g class="uml-node" data-node-id="act-research"><rect x="234" y="86" width="160" height="54" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/><text x="314" y="109" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e2e8f0">⑤ Research</text><text x="314" y="127" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">05-research-fact</text></g>
+  <g class="uml-node" data-node-id="act-research"><rect x="234" y="86" width="160" height="54" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/><text x="314" y="109" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e2e8f0">⑤ Research</text><text x="314" y="127" text-anchor="middle" class="mono" font-size="9.2" fill="#94a3b8">05-research + index.md</text></g>
   <g class="uml-node" data-node-id="act-plan"><rect x="430" y="86" width="184" height="54" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/><text x="522" y="109" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e2e8f0">① Plan &amp; ② Test 승인</text><text x="522" y="127" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">01-plan + 02-test-first</text></g>
   <g class="uml-node" data-node-id="act-impact"><rect x="734" y="86" width="184" height="54" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/><text x="826" y="109" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e2e8f0">④ Impact &amp; ⑥ Walkthrough</text><text x="826" y="127" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">04-impact + 06-walkthrough</text></g>
   <g class="uml-node" data-node-id="act-handoff"><rect x="952" y="86" width="166" height="54" rx="10" fill="#0f172a" stroke="#34d399" stroke-width="1.5"/><text x="1035" y="109" text-anchor="middle" font-size="11.5" font-weight="700" fill="#34d399">⑦ re0-git Handoff</text><text x="1035" y="127" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">07-re0-handoff</text></g>
 
-  <g class="uml-node" data-node-id="act-atomic"><rect x="430" y="202" width="184" height="54" rx="10" fill="#0f172a" stroke="#818cf8" stroke-width="1.5"/><text x="522" y="225" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e2e8f0">③ 소단위 구현 (&lt;200줄)</text><text x="522" y="243" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">03-atomic-impl + os-run</text></g>
-  <g class="uml-node" data-node-id="act-gate"><polygon points="698,203 726,229 698,255 670,229" fill="#0f172a" stroke="#fbbf24" stroke-width="1.8"/><text x="698" y="233" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#fbbf24">Gate?</text><text x="698" y="195" text-anchor="middle" class="mono" font-size="9" fill="#fbbf24">os-run / Gate 통과?</text></g>
+  <g class="uml-node" data-node-id="act-atomic"><rect x="430" y="202" width="184" height="54" rx="10" fill="#0f172a" stroke="#818cf8" stroke-width="1.5"/><text x="522" y="225" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e2e8f0">③ 소단위 구현 (&lt;200줄)</text><text x="522" y="243" text-anchor="middle" class="mono" font-size="9.2" fill="#94a3b8">03-atomic + rules/index.md</text></g>
+  <g class="uml-node" data-node-id="act-gate"><polygon points="698,203 726,229 698,255 670,229" fill="#0f172a" stroke="#fbbf24" stroke-width="1.8"/><text x="698" y="233" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#fbbf24">Gate?</text><text x="698" y="195" text-anchor="middle" class="mono" font-size="9" fill="#fbbf24">Gate / policy 통과?</text></g>
 
-  <g class="uml-node" data-node-id="act-capture"><rect x="430" y="320" width="210" height="54" rx="10" fill="#0f172a" stroke="#fb7185" stroke-width="1.5"/><text x="535" y="343" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fb7185">events.db Async 기록</text><text x="535" y="361" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">os-capture · WAL ~25ms</text></g>
-  <g class="uml-node" data-node-id="act-dedup"><rect x="680" y="320" width="210" height="54" rx="10" fill="#0f172a" stroke="#fbbf24" stroke-width="1.5"/><text x="785" y="343" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fbbf24">90d Dedup Fingerprint</text><text x="785" y="361" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">(session, branch) 집계</text></g>
-  <g class="uml-node" data-node-id="act-precommit"><rect x="930" y="320" width="188" height="54" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-width="1.3"/><text x="1024" y="343" text-anchor="middle" font-size="11.5" font-weight="700" fill="#38bdf8">Pre-commit &amp; Live</text><text x="1024" y="361" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">router + os-render-docs</text></g>
+  <g class="uml-node" data-node-id="act-capture"><rect x="430" y="320" width="210" height="54" rx="10" fill="#0f172a" stroke="#fb7185" stroke-width="1.5"/><text x="535" y="343" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fb7185">policy.toml + redact()</text><text x="535" y="361" text-anchor="middle" class="mono" font-size="9.2" fill="#94a3b8">skip daemon · mask · exit 0</text></g>
+  <g class="uml-node" data-node-id="act-dedup"><rect x="680" y="320" width="210" height="54" rx="10" fill="#0f172a" stroke="#fbbf24" stroke-width="1.5"/><text x="785" y="343" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fbbf24">90d Dedup + project_id</text><text x="785" y="361" text-anchor="middle" class="mono" font-size="9.2" fill="#94a3b8">git-common-dir + (sess, br)</text></g>
+  <g class="uml-node" data-node-id="act-precommit"><rect x="930" y="320" width="188" height="54" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-width="1.3"/><text x="1024" y="343" text-anchor="middle" font-size="11.5" font-weight="700" fill="#38bdf8">Staged Hook &amp; Live</text><text x="1024" y="361" text-anchor="middle" class="mono" font-size="9.2" fill="#94a3b8">git show :AGENTS.md + docs</text></g>
 
   <g class="uml-node" data-node-id="act-scheduler"><circle cx="212" cy="466" r="13" fill="#0f172a" stroke="#34d399" stroke-width="1.6"/><text x="212" y="494" text-anchor="middle" class="mono" font-size="9" fill="#34d399">04:00</text></g>
   <g class="uml-node" data-node-id="act-stage1"><rect x="248" y="439" width="164" height="54" rx="10" fill="#0f172a" stroke="#34d399" stroke-width="1.5"/><text x="330" y="462" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e2e8f0">Stage 1: 0-Tok 스캔</text><text x="330" y="480" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">후보 + Doc Rot GC</text></g>
   <polygon points="476,440 504,466 476,492 448,466" fill="#0f172a" stroke="#34d399" stroke-width="1.8"/><text x="476" y="470" text-anchor="middle" class="mono" font-size="9" font-weight="700" fill="#34d399">후보?</text>
   <circle cx="476" cy="522" r="9" fill="none" stroke="#94a3b8" stroke-width="1.5"/><circle cx="476" cy="522" r="5" fill="#94a3b8"/><text x="492" y="526" class="mono" font-size="9" fill="#94a3b8">0건 종료</text>
   <g class="uml-node" data-node-id="act-worktree"><rect x="548" y="439" width="162" height="54" rx="10" fill="#0f172a" stroke="#34d399" stroke-width="1.5"/><text x="629" y="462" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e2e8f0">/tmp Worktree 생성</text><text x="629" y="480" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">curate/YYYY-MM-DD</text></g>
-  <g class="uml-node" data-node-id="act-ssotize"><rect x="742" y="439" width="194" height="54" rx="10" fill="#0f172a" stroke="#818cf8" stroke-width="1.5"/><text x="839" y="462" text-anchor="middle" font-size="11" font-weight="700" fill="#e2e8f0">ssotize / AutoFA / docs</text><text x="839" y="480" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">08-ssotize-audit + render</text></g>
-  <g class="uml-node" data-node-id="act-pr"><rect x="966" y="439" width="152" height="54" rx="10" fill="#0f172a" stroke="#34d399" stroke-width="1.5"/><text x="1042" y="462" text-anchor="middle" font-size="11" font-weight="700" fill="#34d399">Draft PR &amp; 병합</text><text x="1042" y="480" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">os-review apply</text></g>
+  <g class="uml-node" data-node-id="act-ssotize"><rect x="742" y="439" width="194" height="54" rx="10" fill="#0f172a" stroke="#818cf8" stroke-width="1.5"/><text x="839" y="462" text-anchor="middle" font-size="11" font-weight="700" fill="#e2e8f0">AST / proposals / docs</text><text x="839" y="480" text-anchor="middle" class="mono" font-size="9.2" fill="#94a3b8">stack-branched + index.md</text></g>
+  <g class="uml-node" data-node-id="act-pr"><rect x="966" y="439" width="152" height="54" rx="10" fill="#0f172a" stroke="#34d399" stroke-width="1.5"/><text x="1042" y="462" text-anchor="middle" font-size="11" font-weight="700" fill="#34d399">Draft PR &amp; 병합</text><text x="1042" y="480" text-anchor="middle" class="mono" font-size="9.2" fill="#94a3b8">os-review apply + index</text></g>
 
   <line class="uml-flow" x1="213" y1="113" x2="230" y2="113" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="6,4" marker-end="url(#a_arr_c)"/>
   <line class="uml-flow" x1="394" y1="113" x2="426" y2="113" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="6,4" marker-end="url(#a_arr_c)"/>
@@ -1726,8 +1957,8 @@ def _inline_uml_stm_svg() -> str:
     <marker id="s_arr_s" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L9 5 L0 9z" fill="#94a3b8"/></marker>
   </defs>
   <rect x="8" y="8" width="1144" height="474" rx="10" fill="none" stroke="#1e293b" stroke-width="1.4"/>
-  <polygon points="8,8 358,8 358,28 344,42 8,42" fill="#111c33" stroke="#38bdf8" stroke-width="1.2"/>
-  <text x="20" y="29" class="mono" font-size="11.5" fill="#e2e8f0"><tspan fill="#38bdf8" font-weight="700">stm</tspan> RulePromotion_90dDedup_And_DocRotGC</text>
+  <polygon points="8,8 378,8 378,28 364,42 8,42" fill="#111c33" stroke="#38bdf8" stroke-width="1.2"/>
+  <text x="20" y="29" class="mono" font-size="11.5" fill="#e2e8f0"><tspan fill="#38bdf8" font-weight="700">stm</tspan> RulePromotion_90dDedup_And_Proposals</text>
 
   <circle cx="48" cy="236" r="9" fill="#38bdf8"/>
   <line class="uml-flow" x1="57" y1="236" x2="90" y2="236" stroke="#38bdf8" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#s_arr_c)"/>
@@ -1736,10 +1967,10 @@ def _inline_uml_stm_svg() -> str:
     <rect x="94" y="164" width="244" height="144" rx="12" fill="#0d1526" stroke="#38bdf8" stroke-width="1.6"/>
     <text x="216" y="187" text-anchor="middle" font-size="12.5" font-weight="700" fill="#e2e8f0">RawEventCaptured</text>
     <line x1="94" y1="198" x2="338" y2="198" stroke="#38bdf8" stroke-width="1"/>
-    <text x="106" y="218" class="mono" font-size="9.5" fill="#cbd5e1">entry / normalize_fingerprint()</text>
-    <text x="106" y="238" class="mono" font-size="9.5" fill="#cbd5e1">do / dedup(session, branch)</text>
-    <text x="106" y="258" class="mono" font-size="9.5" fill="#cbd5e1">do / 90d sliding window</text>
-    <text x="106" y="278" class="mono" font-size="9.5" fill="#cbd5e1">exit / evaluate guards</text>
+    <text x="106" y="218" class="mono" font-size="9.2" fill="#cbd5e1">entry / redact() + project_id()</text>
+    <text x="106" y="238" class="mono" font-size="9.2" fill="#cbd5e1">do / dedup(session, branch)</text>
+    <text x="106" y="258" class="mono" font-size="9.2" fill="#cbd5e1">do / 90d project_spread window</text>
+    <text x="106" y="278" class="mono" font-size="9.2" fill="#cbd5e1">exit / evaluate stack &amp; spread</text>
   </g>
 
   <g id="stm-ignored" class="uml-node stm-state" data-node-id="stm-ignored">
@@ -1760,10 +1991,10 @@ def _inline_uml_stm_svg() -> str:
     <rect x="456" y="188" width="292" height="128" rx="12" fill="#0d1526" stroke="#818cf8" stroke-width="1.6"/>
     <text x="602" y="211" text-anchor="middle" font-size="12.5" font-weight="700" fill="#e2e8f0">SoftRuleStaged</text>
     <line x1="456" y1="222" x2="748" y2="222" stroke="#818cf8" stroke-width="1"/>
-    <text x="468" y="242" class="mono" font-size="9.5" fill="#cbd5e1">entry / Bad/Good + delete_cond</text>
-    <text x="468" y="262" class="mono" font-size="9.5" fill="#cbd5e1">do / paperthin ssotize 단일화</text>
-    <text x="468" y="282" class="mono" font-size="9.5" fill="#cbd5e1">do / stage global/rules/auto-*.md</text>
-    <text x="468" y="302" class="mono" font-size="9.5" fill="#cbd5e1">exit / os-review apply -&gt; promoted</text>
+    <text x="468" y="242" class="mono" font-size="9.2" fill="#cbd5e1">entry / scope + Bad/Good + ttl</text>
+    <text x="468" y="262" class="mono" font-size="9.2" fill="#cbd5e1">do / paperthin ssotize 단일화</text>
+    <text x="468" y="282" class="mono" font-size="9.2" fill="#cbd5e1">do / stage global/rules/auto-*.md</text>
+    <text x="468" y="302" class="mono" font-size="9.2" fill="#cbd5e1">exit / os-review -&gt; rebuild index</text>
   </g>
 
   <g id="stm-purged" class="uml-node stm-state" data-node-id="stm-purged">
@@ -1773,18 +2004,18 @@ def _inline_uml_stm_svg() -> str:
     <text x="866" y="242" class="mono" font-size="9.5" fill="#cbd5e1">entry / delete_cond 충족 감지</text>
     <text x="866" y="262" class="mono" font-size="9.5" fill="#cbd5e1">do / 노후 제약 자동 삭제</text>
     <text x="866" y="282" class="mono" font-size="9.5" fill="#cbd5e1">do / 추론 자유도 복구</text>
-    <text x="866" y="302" class="mono" font-size="9.5" fill="#cbd5e1">exit / prune rule_registry</text>
+    <text x="866" y="302" class="mono" font-size="9.5" fill="#cbd5e1">exit / prune registry + index</text>
   </g>
   <circle cx="1132" cy="252" r="10" fill="none" stroke="#fb7185" stroke-width="1.8"/><circle cx="1132" cy="252" r="5.5" fill="#fb7185"/>
   <line id="edge-purged-end" class="stm-edge" x1="1100" y1="252" x2="1119" y2="252" stroke="#fb7185" stroke-width="1.8" marker-end="url(#s_arr_r)"/>
 
   <g id="stm-hard" class="uml-node stm-state" data-node-id="stm-hard">
     <rect x="456" y="344" width="352" height="122" rx="12" fill="#0d1526" stroke="#34d399" stroke-width="1.6"/>
-    <text x="632" y="367" text-anchor="middle" font-size="12.5" font-weight="700" fill="#34d399">HardGateSynthesized</text>
+    <text x="632" y="367" text-anchor="middle" font-size="12.5" font-weight="700" fill="#34d399">HardGateOrProposal</text>
     <line x1="456" y1="378" x2="808" y2="378" stroke="#34d399" stroke-width="1"/>
-    <text x="468" y="398" class="mono" font-size="9.5" fill="#cbd5e1">entry / NVIDIA AutoFA Python Detector 생성</text>
-    <text x="468" y="418" class="mono" font-size="9.5" fill="#cbd5e1">do / 기존 마크다운 Soft Rule 삭제</text>
-    <text x="468" y="438" class="mono" font-size="9.5" fill="#cbd5e1">exit / register hard_gate + pre-commit</text>
+    <text x="468" y="398" class="mono" font-size="9.2" fill="#cbd5e1">entry / Python -&gt; gates/detectors/auto_*.py</text>
+    <text x="468" y="418" class="mono" font-size="9.2" fill="#cbd5e1">do / Non-Py -&gt; gates/proposals/&lt;id&gt;-&lt;slug&gt;.md</text>
+    <text x="468" y="438" class="mono" font-size="9.2" fill="#cbd5e1">exit / rule_registry + pre-commit / PR spec</text>
   </g>
 
   <path id="edge-hit1" class="uml-flow stm-edge" d="M 338 198 L 386 198 L 386 111 L 452 111" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-dasharray="6,4" marker-end="url(#s_arr_s)"/>
@@ -2389,7 +2620,8 @@ input[type="range"] {
     <div class="brand">
       <span class="brand-dot"></span>
       <span>ArousOS v__VERSION__ Blueprint</span>
-      <span class="badge badge-cyan">~/my-engineering-os</span>
+      <span class="badge badge-cyan">Zero-Lock-In</span>
+      <span class="badge badge-indigo">~/my-engineering-os</span>
     </div>
     <nav class="nav-links">
       <a href="#telemetry">1. Telemetry</a>
@@ -2411,26 +2643,28 @@ input[type="range"] {
     <div class="sec-head">
       <div>
         <h2>1. Real-Time Inventory &amp; Live SQLite Telemetry</h2>
-        <p class="sec-sub">Disk-synced static repository snapshot merged with local <code>state/live_metrics.js</code> (zero external requests).</p>
+        <p class="sec-sub">Disk-synced static repository snapshot merged with local <code>state/live_metrics.js</code> (host-only <code>policy.toml</code> authority, zero external requests).</p>
       </div>
       <div class="btn-group">
-        <span class="badge __ROUTER_CLS__">Router Budget: __ROUTER_TOKENS__/__ROUTER_LIMIT__ tok (__ROUTER_STATUS__)</span>
+        <span class="badge __ROUTER_CLS__">Router Proxy: __ROUTER_TOKENS__ (__ROUTER_WARN_LIMIT__ warn / __ROUTER_HARD_LIMIT__ hard / __ROUTER_ABS_MAX__ max · __ROUTER_STATUS__)</span>
         <span class="badge badge-cyan">Source Files: __SOURCE_FILE_COUNT__</span>
       </div>
     </div>
     <div class="kpi-grid">
-      <div class="kpi-card"><div class="kpi-label">Global Rules</div><div class="kpi-val" style="color:var(--cyan)">__RULES_COUNT__</div><div class="kpi-hint">global/rules/*.md</div></div>
+      <div class="kpi-card"><div class="kpi-label">Global Rules</div><div class="kpi-val" style="color:var(--cyan)">__RULES_COUNT__</div><div class="kpi-hint">+ index.md (__RULES_INDEX_ENTRIES__ entries / __RULES_INDEX_TOKENS__ tok)</div></div>
       <div class="kpi-card"><div class="kpi-label">Control Skills</div><div class="kpi-val" style="color:var(--indigo)">__SKILLS_COUNT__</div><div class="kpi-hint">01-plan .. 09-capture</div></div>
-      <div class="kpi-card"><div class="kpi-label">Hard Gates</div><div class="kpi-val" style="color:var(--emerald)">__GATES_COUNT__</div><div class="kpi-hint">AST detectors</div></div>
-      <div class="kpi-card"><div class="kpi-label">Router Tokens</div><div class="kpi-val" style="color:var(--emerald)">__ROUTER_TOKENS__/__ROUTER_LIMIT__</div><div class="kpi-hint">0 fenced code blocks</div></div>
-      <div class="kpi-card"><div class="kpi-label">Open Events (DB)</div><div id="kpi-open-events" class="kpi-val" style="color:var(--amber)">0</div><div class="kpi-hint">state/events.db</div></div>
+      <div class="kpi-card"><div class="kpi-label">Hard Gates (AST)</div><div class="kpi-val" style="color:var(--emerald)">__GATES_COUNT__</div><div class="kpi-hint">gates/detectors/*.py</div></div>
+      <div class="kpi-card"><div class="kpi-label">Gate Proposals</div><div class="kpi-val" style="color:var(--indigo)">__PROPOSALS_COUNT__</div><div class="kpi-hint">gates/proposals/*.md</div></div>
+      <div class="kpi-card"><div class="kpi-label">Test Suite</div><div class="kpi-val" style="color:var(--cyan)">__TESTS_COUNT__</div><div class="kpi-hint">tests/*.py (stdlib)</div></div>
+      <div class="kpi-card"><div class="kpi-label">Router Proxy</div><div class="kpi-val" style="color:var(--emerald)">__ROUTER_TOKENS__/__ROUTER_HARD_LIMIT__</div><div class="kpi-hint">warn __ROUTER_WARN_LIMIT__ · max __ROUTER_ABS_MAX__ · 0 fenced</div></div>
+      <div class="kpi-card"><div class="kpi-label">Open Events (DB)</div><div id="kpi-open-events" class="kpi-val" style="color:var(--amber)">0</div><div class="kpi-hint">state/events.db (redacted)</div></div>
       <div class="kpi-card"><div class="kpi-label">90d Candidates</div><div id="kpi-candidates" class="kpi-val" style="color:var(--rose)">0</div><div class="kpi-hint">v_promotion_candidates</div></div>
-      <div class="kpi-card"><div class="kpi-label">Active Rules (DB)</div><div id="kpi-active-rules" class="kpi-val" style="color:var(--cyan)">0</div><div class="kpi-hint">rule_registry</div></div>
+      <div class="kpi-card"><div class="kpi-label">Active Rules (DB)</div><div id="kpi-active-rules" class="kpi-val" style="color:var(--cyan)">0</div><div class="kpi-hint">rule_registry (scoped)</div></div>
       <div class="kpi-card"><div class="kpi-label">Spec Hash</div><div class="kpi-val" style="color:var(--indigo)">#__SPEC_HASH7__</div><div class="kpi-hint">Deterministic SHA-256</div></div>
     </div>
     <div class="agent-dist">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-        <span class="mono" style="font-size:12px;font-weight:600">4-Agent Capture Distribution (<code>events.db</code>)</span>
+        <span class="mono" style="font-size:12px;font-weight:600">4-Agent Capture Distribution (<code>events.db</code> · <code>__TOKEN_ESTIMATOR__</code>)</span>
         <span id="metrics-updated-at" class="mono" style="font-size:11px;color:var(--subtle)">snapshot: offline</span>
       </div>
       <div id="agent-dist-bar" class="agent-dist-bar"></div>
@@ -2441,8 +2675,8 @@ input[type="range"] {
   <section id="evolution">
     <div class="sec-head">
       <div>
-        <h2>2. Architecture Evolution (v1 &rarr; v2 &rarr; v2.5) &amp; 4-Agent &times; OS Matrix</h2>
-        <p class="sec-sub">Universal 2-Tier SSOT shared across Claude Code, Codex, Oh-My-Pi, and Antigravity on macOS, Ubuntu, and Docker.</p>
+        <h2>2. Architecture Evolution (v1 &rarr; v2 &rarr; v2.5 &rarr; v2.6) &amp; 4-Agent &times; OS Matrix</h2>
+        <p class="sec-sub">Zero-Lock-In Tier 1 host authority (<code>policy.toml</code>) paired with standalone Tier 2 repositories across Claude Code, Codex, Oh-My-Pi, and Antigravity.</p>
       </div>
     </div>
     <div class="evo-grid">
@@ -2464,13 +2698,22 @@ input[type="range"] {
           <li>Isolated <code>/tmp</code> worktree nightly curator + Morning PR Gate.</li>
         </ul>
       </div>
-      <div class="card" style="border-color:rgba(56,189,248,.5)">
+      <div class="card" style="border-color:rgba(56,189,248,.4)">
         <span class="badge badge-cyan" style="margin-bottom:8px">v2.5 — Universal Zero-Rot OS</span>
         <h3>4-Agent Sync, Stdlib Core &amp; Auto-Docs</h3>
         <ul>
           <li>100% Python 3.11+ stdlib core (0 MB idle RAM, Docker TRUNCATE fallback).</li>
           <li>Safe/replace 4-agent sync (<code>claude</code>, <code>codex</code>, <code>oh-my-pi</code>, <code>agy</code>).</li>
           <li><code>os-render-docs</code> pre-commit gate keeps SVG, HTML &amp; README byte-synced.</li>
+        </ul>
+      </div>
+      <div class="card" style="border-color:rgba(52,211,153,.55)">
+        <span class="badge badge-emerald" style="margin-bottom:8px">v2.6 — Zero-Lock-In &amp; Host Policy</span>
+        <h3>Host-Only Control, Redaction &amp; Closed Retrieval</h3>
+        <ul>
+          <li><code>--adopt</code> writes ONLY host <code>policy.toml</code> (0B repo edits); optional staged-blob hook preserves <code>pre-commit.user</code>.</li>
+          <li><code>redact_sensitive_text()</code> + worktree-invariant <code>project_id</code> + <code>OS_RUN_ACTIVE=1</code> dedup.</li>
+          <li>Calibrated <code>500 / 800 / 1200</code> proxy budget, <code>global/rules/index.md</code> retrieval, and stack-branched <code>AST / proposals</code> curation.</li>
         </ul>
       </div>
     </div>
@@ -2489,32 +2732,32 @@ input[type="range"] {
         <tbody>
           <tr>
             <td class="mono" style="color:var(--cyan);font-weight:700">claude</td>
-            <td class="mono">~/.claude/ (CLAUDE.md, skills, settings.json)</td>
-            <td class="mono">PostToolUse Bash -&gt; os-capture --hook</td>
+            <td class="mono">~/.claude/ (CLAUDE.md, rules-index.md, skills, settings.json)</td>
+            <td class="mono">PostToolUse Bash -&gt; os-capture --hook (skip OS_RUN_ACTIVE=1)</td>
             <td><span class="badge badge-emerald">launchd + WAL</span></td>
             <td><span class="badge badge-emerald">systemd + WAL</span></td>
             <td><span class="badge badge-amber">cron + TRUNCATE</span></td>
           </tr>
           <tr>
             <td class="mono" style="color:var(--indigo);font-weight:700">codex</td>
-            <td class="mono">~/.codex/ (AGENTS.md, skills; preserves config.toml)</td>
-            <td class="mono">os-run &lt;cmd&gt; + os-capture record</td>
+            <td class="mono">~/.codex/ (AGENTS.md, rules-index.md, skills; preserves config.toml)</td>
+            <td class="mono">os-run -- &lt;gate&gt; + os-capture record (redact() + policy.toml)</td>
             <td><span class="badge badge-emerald">launchd + WAL</span></td>
             <td><span class="badge badge-emerald">systemd + WAL</span></td>
             <td><span class="badge badge-amber">cron + TRUNCATE</span></td>
           </tr>
           <tr>
             <td class="mono" style="color:var(--emerald);font-weight:700">oh-my-pi</td>
-            <td class="mono">~/.omp/agent &amp; ~/.pi/agent + extensions/</td>
-            <td class="mono">os-capture-ext.ts (tool_result + end)</td>
+            <td class="mono">~/.omp/agent &amp; ~/.pi/agent + rules-index.md + extensions/</td>
+            <td class="mono">os-capture-ext.ts (skip OS_RUN_ACTIVE / ORCA_BOT_DAEMON)</td>
             <td><span class="badge badge-emerald">launchd + WAL</span></td>
             <td><span class="badge badge-emerald">systemd + WAL</span></td>
             <td><span class="badge badge-amber">cron + TRUNCATE</span></td>
           </tr>
           <tr>
             <td class="mono" style="color:var(--amber);font-weight:700">agy</td>
-            <td class="mono">~/.gemini/antigravity/ (skills, AGENTS.md)</td>
-            <td class="mono">os-run &lt;cmd&gt; + 09-os-capture</td>
+            <td class="mono">~/.gemini/antigravity/ (skills, AGENTS.md, rules-index.md)</td>
+            <td class="mono">os-run -- &lt;gate&gt; + 09-os-capture (redact() + project_id)</td>
             <td><span class="badge badge-emerald">launchd + WAL</span></td>
             <td><span class="badge badge-emerald">systemd + WAL</span></td>
             <td><span class="badge badge-amber">cron + TRUNCATE</span></td>
@@ -2627,13 +2870,13 @@ input[type="range"] {
       </div>
       <div class="card">
         <span class="badge badge-emerald">NVIDIA AutoFA</span>
-        <h3 style="margin-top:8px">Automated Hard Gate Synthesis</h3>
-        <p style="font-size:12.5px;color:var(--muted);margin:0">90일 내 3회 이상 반복되거나 <code>invariant</code> 위반 시, 프롬프트 대신 결정론적 Python AST 검출기(<code>gates/detectors/auto_*.py</code>)를 합성하고 기존 Soft Rule 문서를 삭제합니다.</p>
+        <h3 style="margin-top:8px">Stack-Branched Hard Gate Synthesis</h3>
+        <p style="font-size:12.5px;color:var(--muted);margin:0">90일 내 3회+ 또는 <code>invariant</code> 위반 시 Python 스택은 결정론적 AST 검출기(<code>gates/detectors/auto_*.py</code>)를 합성해 Soft Rule을 대체하고, 비Python(<code>.mjs</code>/<code>.sh</code>/<code>.md</code>)은 스코프 규칙과 <code>gates/proposals/*.md</code> 네이티브 검증 스펙을 생성합니다.</p>
       </div>
       <div class="card">
         <span class="badge badge-cyan">utopia</span>
-        <h3 style="margin-top:8px">Invariant-Driven Engineering Loop</h3>
-        <p style="font-size:12.5px;color:var(--muted);margin:0">라우터(&le;500 tok), 불변조건(<code>INVARIANTS.md</code>), 소단위 구현(&lt;200줄), 자동 문서화(<code>os-render-docs</code>)를 하나의 닫힌 피드백 루프로 연결합니다.</p>
+        <h3 style="margin-top:8px">Zero-Lock-In Engineering Loop</h3>
+        <p style="font-size:12.5px;color:var(--muted);margin:0">보정 프록시 라우터(500 warn / 800 hard / 1200 max proxy tok), <code>policy.toml</code> 호스트 통제, <code>rules/index.md</code> 온디맨드 검색, 자동 문서화(<code>os-render-docs</code>)를 닫힌 루프로 연결합니다.</p>
       </div>
     </div>
   </section>
@@ -2642,13 +2885,13 @@ input[type="range"] {
     <div class="sec-head">
       <div>
         <h2>5. Real-Disk-Synced 2-Tier File Tree &amp; Code Inspector</h2>
-        <p class="sec-sub">Embedded verbatim from disk during <code>os-render-docs</code> (portable <code>~/my-engineering-os</code> paths only).</p>
+        <p class="sec-sub">Embedded verbatim from disk during <code>os-render-docs</code> (including <code>policy.toml.template</code>, <code>rules/index.md</code>, <code>gates/proposals/</code>, and <code>tests/</code>).</p>
       </div>
     </div>
     <div class="ide-grid">
       <div class="tree-pane">
         <div class="tree-search">
-          <input id="file-search" class="input" type="search" placeholder="Search files (e.g. schema, os-run, router)...">
+          <input id="file-search" class="input" type="search" placeholder="Search files (policy, index, proposals, tests)...">
         </div>
         <div id="file-tree-list" class="tree-list"></div>
       </div>
@@ -2784,46 +3027,48 @@ window.OS_LIVE_METRICS = window.OS_LIVE_METRICS || __FALLBACK_METRICS_JSON__;
 
   /* 3. Multi-UML 2.5 Viewer & Inspector */
   const NODE_META = {
-    "cmp-rules": { title: "Tier 1 Global Rules", desc: "Bad/Good 코드 스니펫과 delete_cond 메타데이터를 포함하는 전역 규칙 저장소.", file: "global/rules/python-core.md", skill: "08-ssotize-audit" },
+    "cmp-rules": { title: "Tier 1 Global Rules & Index", desc: "global/rules/index.md 온디맨드 인덱스(<=25 항목, <=350 proxy tok)와 Bad/Good + delete_cond 규칙 저장소.", file: "global/rules/index.md", skill: "08-ssotize-audit" },
+    "cmp-policy": { title: "Host-Only Policy Authority", desc: "외부 저장소를 수정하지 않고 ~/.config/engineering-os/policy.toml에서 데몬/종료코드 제외, 500/800/1200 한도, --adopt 등록을 통제합니다.", file: "templates/policy.toml.template", skill: "04-impact-check" },
     "cmp-skills": { title: "Control Skills (01..09)", desc: "4대 에이전트에 심볼릭 링크로 배포되는 9개 제어 프롬프트 스킬.", file: "global/skills/01-plan-gate/SKILL.md", skill: "01-plan-gate" },
-    "cmp-ledger": { title: "SQLite WAL Event Ledger", desc: "events, rule_registry, v_promotion_candidates(90일 중복제거) 스키마.", file: "state/schema.sql", skill: "09-os-capture" },
-    "cmp-renderer": { title: "Zero-Rot Docs Renderer", desc: "실제 디스크 인벤토리를 스캔해 4종 SVG, 대시보드 HTML, README를 동기화합니다.", file: "bin/os-render-docs", skill: "08-ssotize-audit" },
-    "cmp-gates": { title: "Hard Gate AST Detectors", desc: "반복 위반(3회+ 또는 invariant)을 결정론적 Python AST 검사로 차단합니다.", file: "gates/detectors/check_layer_boundary.py", skill: "04-impact-check" },
-    "cmp-port-symlink": { title: "Port p_symlink", desc: "Tier 1 SSOT를 4대 에이전트 디렉토리(~/.claude, ~/.codex, ~/.omp, ~/.gemini)에 연결.", file: "bin/os-sync-agents", skill: null },
-    "cmp-port-wal": { title: "Port p_wal_append", desc: "Day Hot Path에서 ~25ms 내 비동기 Fail-Open으로 SQLite WAL에 실패 이벤트를 기록.", file: "bin/os-capture", skill: "09-os-capture" },
-    "cmp-port-gate": { title: "Port p_hard_gate", desc: "pre-commit 시점에 라우터 예산 및 레이어 경계 AST 게이트를 강제 실행.", file: "gates/detectors/check_layer_boundary.py", skill: "04-impact-check" },
-    "cmp-sync": { title: "os-sync-agents", desc: "safe/replace 모드로 4대 에이전트 설정과 pre-commit 훅을 무파괴 동기화.", file: "bin/os-sync-agents", skill: null },
-    "cmp-omp": { title: "Oh-My-Pi Extension", desc: "tool_result 및 tool_execution_end 훅을 감지해 os-capture를 detached 실행.", file: "adapters/oh-my-pi/os-capture-ext.ts", skill: "09-os-capture" },
-    "cmp-capture": { title: "os-capture (Fail-Open)", desc: "어떤 예외가 발생해도 항상 exit 0을 반환하며 fingerprint를 정규화해 기록.", file: "bin/os-capture", skill: "09-os-capture" },
-    "cmp-osrun": { title: "os-run (Real-Time Tee)", desc: "stdout/stderr 실시간 스트리밍 + 원래 종료코드 보존 + 실패 시에만 DB 기록.", file: "bin/os-run", skill: "03-atomic-impl" },
-    "cmp-common": { title: "lib/common.py", desc: "100% Python stdlib 공용 런타임(WAL/TRUNCATE, fingerprint, 토큰 추정).", file: "lib/common.py", skill: null },
-    "cmp-port-router": { title: "Port p_router", desc: "500토큰 이하, 코드블록 0개 불변조건을 지키는 프로젝트 라우터 바인딩.", file: "templates/AGENTS.router.md", skill: "01-plan-gate" },
-    "cmp-port-osrun": { title: "Port p_os_run", desc: "테스트/린트/빌드 명령을 감싸 실패 트레이스를 자동 포착하는 실행 포트.", file: "bin/os-run", skill: "02-test-first" },
-    "cmp-router": { title: "AGENTS.router.md", desc: "프로젝트 루트 AGENTS.md (<=500 tok, 코드블록 금지) 및 CLAUDE.md 심볼릭 링크.", file: "templates/AGENTS.router.md", skill: "01-plan-gate" },
-    "cmp-invariants": { title: "INVARIANTS.template.md", desc: "프로젝트 불변조건 선언서 — 위반 시 즉시 Hard Gate 승격 대상.", file: "templates/INVARIANTS.template.md", skill: "04-impact-check" },
-    "cmp-init": { title: "bin/os-init-project", desc: "새 프로젝트에 AGENTS.md, CLAUDE.md 심볼릭 링크, pre-commit 훅을 1초 만에 배포.", file: "bin/os-init-project", skill: "01-plan-gate" },
-    "cmp-curate": { title: "bin/os-curate", desc: "Stage 1 0-토큰 필터 후 후보 존재 시에만 /tmp 격리 Worktree에서 야간 PR 생성.", file: "bin/os-curate", skill: "08-ssotize-audit" },
-    "cmp-review": { title: "bin/os-review", desc: "아침 PR 게이트: status / diff / apply / reject로 안전한 main 병합 통제.", file: "bin/os-review", skill: "07-re0-handoff" },
+    "cmp-ledger": { title: "SQLite WAL Event Ledger", desc: "redact_sensitive_text() 적용 + git-common-dir 기반 project_id로 워크트리 통합 집계하는 events/rule_registry 스키마.", file: "state/schema.sql", skill: "09-os-capture" },
+    "cmp-renderer": { title: "Zero-Rot Docs Renderer", desc: "실제 디스크/스테이지 인벤토리를 스캔해 4종 SVG, 대시보드 HTML, README를 동기화합니다.", file: "bin/os-render-docs", skill: "08-ssotize-audit" },
+    "cmp-gates": { title: "Hard Gate AST Detectors", desc: "Python 스택의 반복 위반(3회+ 또는 invariant)을 결정론적 AST 검사로 차단합니다.", file: "gates/detectors/check_layer_boundary.py", skill: "04-impact-check" },
+    "cmp-proposals": { title: "Non-Python Gate Proposals", desc: "Node .mjs/Shell/Markdown 스택 반복 오류에 대해 대상 저장소 PR 이관용 네이티브 테스트 스펙(gates/proposals/*.md)을 제공합니다.", file: "gates/proposals/README.md", skill: "04-impact-check" },
+    "cmp-port-symlink": { title: "Port p_symlink", desc: "Tier 1 SSOT(global-base.md + rules-index.md + skills)를 4대 에이전트 디렉토리에 연결.", file: "bin/os-sync-agents", skill: null },
+    "cmp-port-wal": { title: "Port p_wal_append", desc: "Day Hot Path에서 policy.toml 필터 및 redact() 적용 후 ~25ms 내 SQLite WAL에 실패 이벤트를 기록.", file: "bin/os-capture", skill: "09-os-capture" },
+    "cmp-port-gate": { title: "Port p_hard_gate", desc: "pre-commit 시점에 스테이지된 AGENTS.md 블롭(git show :AGENTS.md)과 레이어 경계 AST 게이트를 검증.", file: "gates/detectors/check_layer_boundary.py", skill: "04-impact-check" },
+    "cmp-sync": { title: "os-sync-agents", desc: "policy.toml 초기 시드 및 global-base.md + rules-index.md를 4대 에이전트에 무파괴 동기화.", file: "bin/os-sync-agents", skill: null },
+    "cmp-omp": { title: "Oh-My-Pi Extension", desc: "OS_RUN_ACTIVE=1 및 ORCA_BOT_DAEMON=1을 즉시 건너뛰고 실패만 os-capture로 전달합니다.", file: "adapters/oh-my-pi/os-capture-ext.ts", skill: "09-os-capture" },
+    "cmp-capture": { title: "os-capture (Fail-Open)", desc: "OS_RUN_ACTIVE=1 중복 차단, policy.toml 필터링, redact() 마스킹, project_id 부여 후 항상 exit 0 반환.", file: "bin/os-capture", skill: "09-os-capture" },
+    "cmp-osrun": { title: "os-run (OS_RUN_ACTIVE=1)", desc: "codex/agy 단일 검증 게이트 래퍼. OS_RUN_ACTIVE=1을 주입해 훅 중복 기록을 막고 실패만 기록.", file: "bin/os-run", skill: "03-atomic-impl" },
+    "cmp-common": { title: "lib/common.py", desc: "100% Python stdlib 공용 런타임(policy.toml, redact(), resolve_project_identity(), stdlib-bpe-proxy-v2, WAL).", file: "lib/common.py", skill: null },
+    "cmp-port-router": { title: "Port p_router", desc: "500 warn / 800 hard / 1200 max 보정 프록시와 코드블록 0개 불변조건을 지키는 독립형 라우터 바인딩.", file: "templates/AGENTS.router.md", skill: "01-plan-gate" },
+    "cmp-port-osrun": { title: "Port p_os_run", desc: "단독 검증 명령을 감싸고 OS_RUN_ACTIVE=1과 redact()를 적용하는 선택적 실행 포트.", file: "bin/os-run", skill: "02-test-first" },
+    "cmp-router": { title: "AGENTS.router.md", desc: "os-run/홈경로 하드코딩이 0개인 독립형 프로젝트 라우터 템플릿(500 warn / 800 hard proxy tok, 0 code blocks).", file: "templates/AGENTS.router.md", skill: "01-plan-gate" },
+    "cmp-invariants": { title: "INVARIANTS.template.md", desc: "독립 실행 가능한 프로젝트 불변조건 선언서 및 OS_HOME 가드 포함 선택적 .envrc.", file: "templates/INVARIANTS.template.md", skill: "04-impact-check" },
+    "cmp-init": { title: "bin/os-init-project", desc: "기본 --adopt(대상 저장소 0B 수정, policy.toml에만 등록) 및 선택적 --install-hook(staged blob + pre-commit.user 보존).", file: "bin/os-init-project", skill: "01-plan-gate" },
+    "cmp-curate": { title: "bin/os-curate", desc: "사전 redact() 적용 후 Python은 AST 검출기, 비Python은 스코프 규칙 + gates/proposals/*.md를 생성합니다.", file: "bin/os-curate", skill: "08-ssotize-audit" },
+    "cmp-review": { title: "bin/os-review", desc: "아침 PR 게이트: apply 시 rule_registry(project_id, scope) 반영 및 global/rules/index.md 결정론적 재생성.", file: "bin/os-review", skill: "07-re0-handoff" },
     "cmp-port-wt": { title: "Port p_worktree_iso", desc: "사용자 작업 트리를 건드리지 않고 /tmp/os-curate-* 격리 워크트리에서 커밋 후 삭제.", file: "bin/os-curate", skill: "08-ssotize-audit" },
-    "act-research": { title: "⑤ Research (추측 금지 조사)", desc: "코드베이스의 실제 파일과 심볼을 먼저 근거로 확인합니다.", file: "global/skills/05-research-fact/SKILL.md", skill: "05-research-fact" },
+    "act-research": { title: "⑤ Research + rules/index.md", desc: "코드베이스의 실제 파일과 rules-index.md 매칭 규칙을 먼저 온디맨드로 확인합니다.", file: "global/rules/index.md", skill: "05-research-fact" },
     "act-plan": { title: "① Plan & ② Test 승인", desc: "구현 전 인터페이스 설계와 실패 테스트 케이스를 먼저 합의합니다.", file: "global/skills/01-plan-gate/SKILL.md", skill: "01-plan-gate" },
     "act-impact": { title: "④ Impact & ⑥ Walkthrough", desc: "사이드 이펙트 자가 검증 후 실행 경로 역추적으로 멘탈 모델을 복구합니다.", file: "global/skills/04-impact-check/SKILL.md", skill: "04-impact-check" },
     "act-handoff": { title: "⑦ re0-git Handoff", desc: "세션 종료 시 커밋·브랜치·다음 액션 스냅샷을 표준 인계합니다.", file: "global/skills/07-re0-handoff/SKILL.md", skill: "07-re0-handoff" },
-    "act-atomic": { title: "③ 소단위 구현 (<200줄)", desc: "커밋 단위를 200줄 이내로 제한하고 os-run으로 즉시 검증합니다.", file: "global/skills/03-atomic-impl/SKILL.md", skill: "03-atomic-impl" },
-    "act-gate": { title: "os-run / Hard Gate 판정", desc: "통과 시 Impact 검증으로, 실패 시 events.db 비동기 기록 후 수정 루프로 복귀.", file: "bin/os-run", skill: "02-test-first" },
-    "act-capture": { title: "events.db Async 기록", desc: "훅 또는 래퍼가 실패 이벤트를 fail-open으로 SQLite WAL에 기록.", file: "bin/os-capture", skill: "09-os-capture" },
-    "act-dedup": { title: "90d Dedup Fingerprint", desc: "동일 (session_id, git_branch) 내 반복 실패를 1건으로 집계해 노이즈를 차단.", file: "state/schema.sql", skill: "09-os-capture" },
-    "act-precommit": { title: "Pre-commit & Live Metrics", desc: "라우터 토큰 예산 체크 및 docs/SVG/HTML 자동 스테이징.", file: "bin/os-render-docs", skill: null },
+    "act-atomic": { title: "③ 소단위 구현 (<200줄)", desc: "커밋 단위를 200줄 이내로 제한하고 claude/omp는 일반 명령, codex/agy는 os-run --으로 검증합니다.", file: "global/skills/03-atomic-impl/SKILL.md", skill: "03-atomic-impl" },
+    "act-gate": { title: "Gate / Policy 판정", desc: "통과 시 Impact 검증으로, 실패 시 policy.toml 제외 규칙 평가 후 redact() 적용 기록.", file: "templates/policy.toml.template", skill: "02-test-first" },
+    "act-capture": { title: "policy.toml + redact() 캡처", desc: "데몬·예외 종료코드를 필터링하고 시크릿/이메일/홈경로를 마스킹해 SQLite WAL에 기록.", file: "bin/os-capture", skill: "09-os-capture" },
+    "act-dedup": { title: "90d Dedup + project_id", desc: "git-common-dir 기반 project_id로 링크드 워크트리를 통합하고 (session_id, git_branch) 중복 제거.", file: "state/schema.sql", skill: "09-os-capture" },
+    "act-precommit": { title: "Staged Hook & Live Metrics", desc: "git show :AGENTS.md 블롭 예산 검증(500/800/1200) 및 pre-commit.user 종료코드 보존.", file: "bin/check-router-budget", skill: null },
     "act-scheduler": { title: "04:00 Scheduler", desc: "macOS launchd / Ubuntu systemd timer / Docker cron 자동 등록기.", file: "bin/install-scheduler", skill: null },
-    "act-stage1": { title: "Stage 1: 0-Token 스캔", desc: "SQLite 90일 후보와 Doc Rot 대상을 0.15초 내 0토큰으로 판별.", file: "bin/os-curate", skill: "08-ssotize-audit" },
+    "act-stage1": { title: "Stage 1: 0-Token 스캔", desc: "SQLite 90일 후보(project_spread 포함)와 Doc Rot 대상을 0.15초 내 0토큰으로 판별.", file: "bin/os-curate", skill: "08-ssotize-audit" },
     "act-worktree": { title: "/tmp Worktree 생성", desc: "후보 존재 시에만 격리된 /tmp/os-curate-* 워크트리를 생성하고 finally에서 삭제.", file: "bin/os-curate", skill: "08-ssotize-audit" },
-    "act-ssotize": { title: "ssotize / AutoFA / os-render-docs", desc: "Soft Rule 통합, AST Hard Gate 합성, SVG/HTML/README 재생성을 일괄 수행.", file: "lib/arch_spec.py", skill: "08-ssotize-audit" },
-    "act-pr": { title: "Draft PR & 아침 병합", desc: "os-review status/diff/apply로 검증 후 main 브랜치에 병합.", file: "bin/os-review", skill: "07-re0-handoff" },
-    "stm-raw": { title: "RawEventCaptured", desc: "normalize_fingerprint() + (session_id, git_branch) 90일 슬라이딩 윈도우 집계.", file: "state/schema.sql", skill: "09-os-capture" },
+    "act-ssotize": { title: "Stack-Branched Curation + Docs", desc: "Python은 AST 검출기, 비Python은 스코프 규칙 + gates/proposals/*.md 및 docs 동기화를 수행.", file: "lib/arch_spec.py", skill: "08-ssotize-audit" },
+    "act-pr": { title: "Draft PR & index.md 갱신", desc: "os-review apply로 검증·병합하고 global/rules/index.md를 결정론적으로 재컴파일합니다.", file: "bin/os-review", skill: "07-re0-handoff" },
+    "stm-raw": { title: "RawEventCaptured", desc: "redact_sensitive_text() + resolve_project_identity() + (session_id, git_branch) 90일 집계.", file: "state/schema.sql", skill: "09-os-capture" },
     "stm-ignored": { title: "IgnoredSingleHit", desc: "1회 단발성 실수는 LLM을 호출하지 않고 90일 후 자동 만료(expired).", file: "bin/os-curate", skill: null },
-    "stm-soft": { title: "SoftRuleStaged", desc: "2회 반복 패턴은 Bad/Good 스니펫 + delete_cond와 함께 ssotize 통합.", file: "global/rules/python-core.md", skill: "08-ssotize-audit" },
-    "stm-hard": { title: "HardGateSynthesized", desc: "3회+ 반복 또는 invariant 위반 시 Python AST 검출기를 생성하고 Soft Rule을 삭제.", file: "gates/detectors/check_layer_boundary.py", skill: "04-impact-check" },
-    "stm-purged": { title: "PurgedByDocRotGC", desc: "패키지 업그레이드나 경로 변경으로 delete_cond 충족 시 노후 규칙 자동 삭제.", file: "bin/os-curate", skill: "08-ssotize-audit" }
+    "stm-soft": { title: "SoftRuleStaged", desc: "2회 반복 패턴은 scope(project:<id>|global) + Bad/Good + delete_cond와 함께 ssotize 통합 후 index.md 반영.", file: "global/rules/python-core.md", skill: "08-ssotize-audit" },
+    "stm-hard": { title: "HardGateOrProposal", desc: "3회+ 반복 또는 invariant 위반 시 Python은 AST 검출기, 비Python은 gates/proposals/<id>-<slug>.md를 생성합니다.", file: "gates/proposals/README.md", skill: "04-impact-check" },
+    "stm-purged": { title: "PurgedByDocRotGC", desc: "패키지 업그레이드나 경로 변경으로 delete_cond 충족 시 노후 규칙을 삭제하고 index.md에서 제거.", file: "bin/os-curate", skill: "08-ssotize-audit" }
   };
 
   let selectedFile = null;
@@ -2883,22 +3128,22 @@ window.OS_LIVE_METRICS = window.OS_LIVE_METRICS || __FALLBACK_METRICS_JSON__;
     hit1: {
       states: ["stm-raw", "stm-ignored", "stm-expired"],
       edges: ["edge-hit1", "edge-expired"],
-      text: "[1회 단발] RawEventCaptured (distinct_hits=1) -> IgnoredSingleHit (0 tokens) -> 90일 경과 후 Expired(◉). 단발성 노이즈로 규칙 문서가 오염되지 않습니다."
+      text: "[1회 단발] RawEventCaptured (redact() + project_id, distinct_hits=1) -> IgnoredSingleHit (0 tokens) -> 90일 경과 후 Expired(◉)."
     },
     hit2: {
       states: ["stm-raw", "stm-soft"],
       edges: ["edge-hit2"],
-      text: "[2회 Soft Rule + ssotize] RawEventCaptured (distinct_hits=2 across distinct session+branch) -> SoftRuleStaged: Bad/Good 스니펫 + delete_cond 생성 및 paperthin ssotize 중복 단일화 -> curate/* PR."
+      text: "[2회 Soft Rule + index.md] RawEventCaptured (distinct_hits=2) -> SoftRuleStaged: scope(project:<id>|global) + Bad/Good + delete_cond -> os-review apply 시 global/rules/index.md 자동 갱신."
     },
     hit3: {
       states: ["stm-raw", "stm-hard"],
       edges: ["edge-hit3"],
-      text: "[3회+ AutoFA Hard Gate] RawEventCaptured (hits>=3 또는 severity='invariant') -> HardGateSynthesized: NVIDIA AutoFA Python AST 검출기 생성 + 기존 마크다운 Soft Rule 삭제 -> pre-commit 강제 차단."
+      text: "[3회+ 스택 분기] Python 스택은 gates/detectors/auto_*.py AST 검출기 합성 후 Soft Rule 삭제; Node/Shell/Markdown 등 비Python은 스코프 규칙 + gates/proposals/<id>-<slug>.md PR 스펙을 생성합니다."
     },
     docrot: {
       states: ["stm-soft", "stm-purged"],
       edges: ["edge-gc", "edge-purged-end"],
-      text: "[버전 업 Doc Rot GC] SoftRuleStaged의 delete_cond(예: python>=3.13, deprecated path 제거) 충족 감지 -> PurgedByDocRotGC: 노후 제약 자동 삭제 & LLM 추론 자유도 복구 -> ◉."
+      text: "[버전 업 Doc Rot GC] SoftRuleStaged의 delete_cond(예: python>=3.13, deprecated path 제거) 충족 감지 -> PurgedByDocRotGC: 노후 규칙 삭제 및 global/rules/index.md 정리 -> ◉."
     }
   };
 
@@ -2976,6 +3221,8 @@ window.OS_LIVE_METRICS = window.OS_LIVE_METRICS || __FALLBACK_METRICS_JSON__;
       re = /--.*$|\b(?:CREATE|TABLE|VIEW|INDEX|IF|NOT|EXISTS|SELECT|FROM|WHERE|GROUP|BY|HAVING|CHECK|IN|INTEGER|TEXT|PRIMARY|KEY|DEFAULT|AS|AND|OR)\b/gi;
     } else if (lang === "typescript") {
       re = /\/\/.*$|\b(?:export|default|function|const|let|var|if|else|try|catch|return|import|from|new|true|false|null|interface|type)\b/g;
+    } else if (lang === "toml") {
+      re = /#.*$|^\s*\[+[^\]]+\]+|\b(?:true|false)\b/g;
     }
     if (!re) return escHtml(line);
     let out = "";
@@ -3025,7 +3272,7 @@ window.OS_LIVE_METRICS = window.OS_LIVE_METRICS || __FALLBACK_METRICS_JSON__;
     activeFileKey = relpath;
     const f = FILES[relpath];
     el("code-file-path").textContent = f.display_path || f.relpath;
-    el("code-file-meta").textContent = f.lines + " lines · " + f.tokens + " tok · " + f.lang;
+    el("code-file-meta").textContent = f.lines + " lines · " + f.tokens + " proxy tok · " + f.lang;
     const lines = String(f.content || "").split("\n");
     const htmlLines = lines.map(function (line, idx) {
       return '<div class="code-line"><span class="ln">' + (idx + 1) + '</span><span class="lc">' + highlightLine(line, f.lang) + '</span></div>';
@@ -3052,11 +3299,11 @@ window.OS_LIVE_METRICS = window.OS_LIVE_METRICS || __FALLBACK_METRICS_JSON__;
 
   /* 6. 5-Step Daily Operations Stepper & Prompt Copy Deck */
   const OPS_STEPS = [
-    { num: "Step 1", title: "Bootstrap & Sync", cmd: "os-sync-agents --mode safe && os-init-project .", desc: "4대 에이전트 심볼릭 링크를 무파괴 동기화하고 Tier 2 프로젝트 라우터(AGENTS.md <=500 tok)와 pre-commit 훅을 설치합니다." },
-    { num: "Step 2", title: "Research & Plan Gate", cmd: "Skills: 05-research-fact -> 01-plan-gate -> 02-test-first", desc: "추측 없이 실제 코드를 조사한 뒤 인터페이스 설계와 테스트 케이스를 먼저 승인받아 방향 이탈을 막습니다." },
-    { num: "Step 3", title: "Atomic Build & os-run", cmd: "os-run pytest -q  # rc!=0 시 events.db 자동 기록", desc: "200줄 이내 소단위로 구현하고 모든 검증 명령을 os-run으로 감싸 실패만 자동 캡처합니다." },
+    { num: "Step 1", title: "Zero-Lock-In Adopt & Sync", cmd: "os-sync-agents --mode safe && os-init-project --adopt .", desc: "policy.toml 시드 및 global-base + rules-index.md를 4대 에이전트에 동기화하고, 대상 저장소를 0바이트도 수정하지 않은 채 호스트 policy.toml에 등록합니다(선택: --install-hook)." },
+    { num: "Step 2", title: "Research, Index & Plan", cmd: "Skills: 05-research-fact -> 01-plan-gate -> 02-test-first", desc: "rules-index.md에서 스택/프로젝트 일치 규칙을 온디맨드로 읽고, 인터페이스 설계와 실패 테스트를 먼저 승인받습니다." },
+    { num: "Step 3", title: "Atomic Build & Safe Capture", cmd: "pytest -q  # claude/omp passive; codex/agy: os-run -- pytest -q", desc: "200줄 이내로 구현하고 claude/omp는 훅으로 자동 수집, codex/agy는 단일 검증 게이트만 os-run --으로 감쌉니다(OS_RUN_ACTIVE=1 중복 차단 + redact())." },
     { num: "Step 4", title: "Impact & Handoff", cmd: "Skills: 04-impact-check -> 06-walkthrough -> 07-re0-handoff", desc: "사이드 이펙트 검증 후 실행 경로 역추적으로 멘탈 모델을 복구하고 re0-git 인계 스냅샷을 남깁니다." },
-    { num: "Step 5", title: "Morning PR Gate", cmd: "os-review status && os-review diff && os-review apply <branch>", desc: "04:00 야간 큐레이터가 격리 /tmp 워크트리에서 만든 curate/* PR을 아침에 검토하고 main에 병합합니다." }
+    { num: "Step 5", title: "Morning PR Gate & Index", cmd: "os-review status && os-review diff && os-review apply <branch>", desc: "04:00 스택 분기 큐레이터(Python AST 또는 non-Python proposals/*.md)가 만든 curate/* PR을 검토·병합하고 global/rules/index.md를 자동 갱신합니다." }
   ];
 
   let activeStepIdx = 0;
@@ -3158,6 +3405,7 @@ window.OS_LIVE_METRICS = window.OS_LIVE_METRICS || __FALLBACK_METRICS_JSON__;
 def render_dashboard_html(inv: dict[str, Any]) -> str:
     """Generate a 100% self-contained single-file HTML5 dashboard with zero external URLs."""
     c = inv["counts"]
+    router = inv["router"]
     snapshot_json = _safe_inline_json(inv)
     fallback_metrics_json = _safe_inline_json(
         {
@@ -3170,8 +3418,15 @@ def render_dashboard_html(inv: dict[str, Any]) -> str:
             "updated_at": "static-snapshot",
         }
     )
-    router_status = "PASS" if inv["router"].get("ok") else "CHECK"
-    router_cls = "badge-emerald" if inv["router"].get("ok") else "badge-rose"
+    if not router.get("ok"):
+        router_status = "CHECK"
+        router_cls = "badge-rose"
+    elif router.get("warn"):
+        router_status = "WARN"
+        router_cls = "badge-amber"
+    else:
+        router_status = "PASS"
+        router_cls = "badge-emerald"
 
     replacements = {
         "__VERSION__": _esc(inv["version"]),
@@ -3181,11 +3436,19 @@ def render_dashboard_html(inv: dict[str, Any]) -> str:
         "__ROUTER_CLS__": router_cls,
         "__ROUTER_TOKENS__": str(c["router_tokens"]),
         "__ROUTER_LIMIT__": str(c["router_limit"]),
+        "__ROUTER_WARN_LIMIT__": str(c.get("router_warn_limit", DEFAULT_ROUTER_WARN_LIMIT)),
+        "__ROUTER_HARD_LIMIT__": str(c.get("router_hard_limit", DEFAULT_ROUTER_HARD_LIMIT)),
+        "__ROUTER_ABS_MAX__": str(c.get("router_absolute_max", DEFAULT_ROUTER_ABSOLUTE_MAX)),
+        "__TOKEN_ESTIMATOR__": _esc(router.get("estimator", DEFAULT_TOKEN_ESTIMATOR)),
         "__ROUTER_STATUS__": router_status,
         "__SOURCE_FILE_COUNT__": str(inv["source_file_count"]),
         "__RULES_COUNT__": str(c["rules"]),
+        "__RULES_INDEX_ENTRIES__": str(c.get("rules_index_entries", 0)),
+        "__RULES_INDEX_TOKENS__": str(c.get("rules_index_tokens", 0)),
         "__SKILLS_COUNT__": str(c["skills"]),
         "__GATES_COUNT__": str(c["gates"]),
+        "__PROPOSALS_COUNT__": str(c.get("proposals", 0)),
+        "__TESTS_COUNT__": str(c.get("tests", 0)),
         "__CMP_SVG__": _inline_uml_cmp_svg(inv),
         "__ACT_SVG__": _inline_uml_act_svg(),
         "__STM_SVG__": _inline_uml_stm_svg(),
@@ -3209,28 +3472,44 @@ def render_readme(inv: dict[str, Any]) -> str:
     """Render deterministic README.md synchronized with actual disk inventory."""
     c = inv["counts"]
     router = inv["router"]
-    router_badge = "PASS" if router.get("ok") else "FAIL"
+    warn_lim = c.get("router_warn_limit", DEFAULT_ROUTER_WARN_LIMIT)
+    hard_lim = c.get("router_hard_limit", c.get("router_limit", DEFAULT_ROUTER_HARD_LIMIT))
+    abs_max = c.get("router_absolute_max", DEFAULT_ROUTER_ABSOLUTE_MAX)
+    estimator = router.get("estimator", DEFAULT_TOKEN_ESTIMATOR)
+    if not router.get("ok"):
+        router_badge = "FAIL"
+    elif router.get("warn"):
+        router_badge = "WARN"
+    else:
+        router_badge = "PASS"
     code_block_state = "0 fenced blocks" if not router.get("has_code_block") else "HAS CODE BLOCKS"
+    idx = inv.get("rules_index", {})
+    idx_status = "present" if idx.get("exists") else "missing"
 
     lines: list[str] = [
         f"# ArousOS v{inv['version']} — AI-Native Personal Engineering OS",
         "",
         (
+            f"`v{inv['version']}` "
+            "`Zero-Lock-In` "
             f"`Spec #{inv['spec_hash7']}` "
             f"`Rules: {c['rules']}` "
             f"`Skills: {c['skills']}` "
             f"`Hard Gates: {c['gates']}` "
-            f"`Router Budget: {c['router_tokens']}/{c['router_limit']} tok ({router_badge})` "
-            f"`Python 3.11+ Stdlib` "
-            f"`macOS · Ubuntu · Docker` "
-            f"`Agents: claude · codex · oh-my-pi · agy`"
+            f"`Proposals: {c.get('proposals', 0)}` "
+            f"`Tests: {c.get('tests', 0)}` "
+            f"`Router Budget: {c['router_tokens']}/{warn_lim} warn · {hard_lim} hard proxy tok ({router_badge})` "
+            "`Python 3.11+ Stdlib` "
+            "`macOS · Ubuntu · Docker` "
+            "`Agents: claude · codex · oh-my-pi · agy`"
         ),
         "",
         (
-            "Universal 2-Tier Single Source of Truth (`~/my-engineering-os`) for "
+            "Zero-Lock-In 2-Tier Single Source of Truth (`~/my-engineering-os` + host `~/.config/engineering-os/policy.toml`) for "
             "**Claude Code**, **Codex**, **Oh-My-Pi**, and **Antigravity**. "
-            "Built 100% on the Python 3.11+ standard library with zero external runtime dependencies, "
-            "fail-open SQLite WAL event capture, isolated `/tmp` nightly curation, and zero-rot auto-synced architecture diagrams."
+            "Built 100% on the Python 3.11+ standard library with non-destructive `--adopt` onboarding (`0B` target repo writes), "
+            "pre-storage secret/home-path redaction, worktree-invariant `project_id` tracking, indexed rule retrieval (`global/rules/index.md`), "
+            "and stack-branched `/tmp` nightly curation."
         ),
         "",
         "## Visual Architecture Gallery",
@@ -3246,7 +3525,7 @@ def render_readme(inv: dict[str, Any]) -> str:
         "### UML 2.5 Activity & Swimlanes (`act`)",
         "![UML Activity Diagram](docs/assets/02-uml-activity-swimlane.svg)",
         "",
-        "### UML 2.5 State Machine (`stm` — 90d Dedup & Doc Rot GC)",
+        "### UML 2.5 State Machine (`stm` — 90d Dedup, Doc Rot GC & Proposals)",
         "![UML State Machine](docs/assets/03-uml-state-machine.svg)",
         "",
         "## Interactive Local HTML Dashboard",
@@ -3266,12 +3545,17 @@ def render_readme(inv: dict[str, Any]) -> str:
         f"- **Spec Hash:** `#{inv['spec_hash7']}` (`{inv['source_file_count']}` source files)",
         (
             f"- **Router Budget (`templates/AGENTS.router.md`):** "
-            f"`{c['router_tokens']} / {c['router_limit']} tok` · `{code_block_state}` · **{router_badge}**"
+            f"`{c['router_tokens']} proxy tok` (`{warn_lim} warn · {hard_lim} hard · {abs_max} abs max`, `{estimator}`) "
+            f"· `{code_block_state}` · **{router_badge}**"
+        ),
+        (
+            f"- **Rule Index (`global/rules/index.md`):** `{idx_status}` "
+            f"(`{idx.get('entry_count', 0)}` entries · `{idx.get('tokens', 0)} / 350 proxy tok`)"
         ),
         "",
         "### Global Rules (`global/rules/*.md`)",
         "",
-        "| Rule | File | Tokens | `delete_cond` | Summary |",
+        "| Rule | File | Proxy Tokens | `delete_cond` | Summary |",
         "| --- | --- | ---: | --- | --- |",
     ]
 
@@ -3287,9 +3571,33 @@ def render_readme(inv: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
+            "### Rule Index & Host Templates (`global/rules/index.md`, `templates/*`)",
+            "",
+            "| Artifact | File | Proxy Tokens | Summary |",
+            "| --- | --- | ---: | --- |",
+        ]
+    )
+    if idx.get("exists"):
+        lines.append(
+            f"| `rules-index` | `{idx['relpath']}` | {idx.get('tokens', 0)} | {_md_escape(idx.get('summary', ''))} |"
+        )
+    else:
+        lines.append("| `rules-index` | `global/rules/index.md` | 0 | Missing index file |")
+
+    if inv["templates"]:
+        for t in inv["templates"]:
+            lines.append(
+                f"| `{_md_escape(t['name'])}` | `{t['relpath']}` | {t['tokens']} | {_md_escape(t['summary'])} |"
+            )
+    else:
+        lines.append("| — | — | 0 | No templates detected |")
+
+    lines.extend(
+        [
+            "",
             "### Control Skills (`global/skills/*/SKILL.md`)",
             "",
-            "| Skill ID | Category | Tokens | Summary |",
+            "| Skill ID | Category | Proxy Tokens | Summary |",
             "| --- | --- | ---: | --- |",
         ]
     )
@@ -3321,6 +3629,25 @@ def render_readme(inv: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
+            "### Proposals (`gates/proposals/*.md`)",
+            "",
+            "| Proposal | Kind | File | Proxy Tokens | Summary |",
+            "| --- | --- | --- | ---: | --- |",
+        ]
+    )
+    proposals = inv.get("proposals", [])
+    if proposals:
+        for prop in proposals:
+            lines.append(
+                f"| `{_md_escape(prop['id'])}` | `{_md_escape(prop.get('kind', 'proposal'))}` "
+                f"| `{prop['relpath']}` | {prop.get('tokens', 0)} | {_md_escape(prop['summary'])} |"
+            )
+    else:
+        lines.append("| — | — | — | 0 | No non-Python gate proposals detected |")
+
+    lines.extend(
+        [
+            "",
             "### CLI Executables (`bin/*`)",
             "",
             "| Command | Executable | Summary |",
@@ -3336,56 +3663,74 @@ def render_readme(inv: dict[str, Any]) -> str:
 
     lines.extend(
         [
+            "",
+            "### Test Suite (`tests/*.py`)",
+            "",
+            "| Test Module | File | Lines | Summary |",
+            "| --- | --- | ---: | --- |",
+        ]
+    )
+    tests_list = inv.get("tests", [])
+    if tests_list:
+        for tst in tests_list:
+            lines.append(
+                f"| `{_md_escape(tst['stem'])}` | `{tst['relpath']}` | {tst.get('lines', 0)} | {_md_escape(tst['summary'])} |"
+            )
+    else:
+        lines.append("| — | — | 0 | No tests detected |")
+
+    lines.extend(
+        [
             "<!-- AUTO-INVENTORY:END -->",
             "",
-            "## Quickstart (macOS & Ubuntu / Docker)",
+            "## Quickstart (v2.6 Zero-Lock-In)",
             "",
-            "### 1. Bootstrap Tier 1 SSOT (`~/my-engineering-os`)",
+            "### 1. Bootstrap Tier 1 SSOT & Host Policy (`~/my-engineering-os`)",
             "",
             "```bash",
-            "# Clone or symlink repository to ~/my-engineering-os",
             "cd ~/my-engineering-os",
-            "",
-            "# Sync all 4 agents safely (preserves existing user rules & skills)",
             "./bin/os-sync-agents --mode safe",
             "source ~/.config/engineering-os/env.sh",
-            "",
-            "# Install nightly 04:00 curator (launchd on macOS, systemd on Ubuntu, cron on Docker)",
             "install-scheduler",
             "```",
             "",
-            "### 2. Initialize Any Tier 2 Project Workspace",
+            "### 2. Adopt an Existing Repo (Zero Repo Writes) or Scaffold New",
             "",
             "```bash",
-            "cd /path/to/your-project",
-            "os-init-project .",
+            "# Host-only adoption (registers canonical project_id in ~/.config/engineering-os/policy.toml; 0B repo edits)",
+            "os-init-project --adopt /path/to/your-project",
+            "",
+            "# Optional local staged-blob pre-commit guard (preserves pre-commit.user)",
+            "os-init-project --adopt --install-hook /path/to/your-project",
+            "",
+            "# Optional standalone scaffolding for new repositories (0 os-run refs in AGENTS.md)",
+            "os-init-project --scaffold /path/to/new-project",
             "```",
             "",
-            "### 3. Open the Interactive Blueprint Dashboard",
+            "### 3. Nightly Curation, Morning Review & Local Dashboard",
             "",
             "```bash",
-            "# macOS / Desktop Linux",
-            "os-dashboard",
-            "",
-            "# Headless Ubuntu / Docker Container",
-            "os-dashboard --serve --port 8787",
+            "os-curate --dry-run          # Inspect 90d candidates & stack routing (AST vs proposals)",
+            "os-review status             # Inspect pending curate/* PR branches",
+            "os-review apply <branch>     # Merge approved PR & rebuild global/rules/index.md",
+            "os-dashboard                 # Open local dashboard (or --serve --port 8787 headless)",
             "```",
             "",
             "## CLI Cheatsheet",
             "",
             "| Command | Purpose |",
             "| --- | --- |",
-            "| `os-sync-agents [--mode safe\\|replace]` | Symlink `~/.local/bin/*`, sync `claude`/`codex`/`oh-my-pi`/`agy`, install pre-commit hook |",
-            "| `os-init-project [dir]` | Deploy Tier 2 `AGENTS.md` (<=500 tok), `CLAUDE.md` symlink, `INVARIANTS.md`, `.envrc`, pre-commit hook |",
-            "| `os-run [--] <cmd...>` | Stream stdout/stderr in real time, preserve exit code, record failures (`rc != 0`) to `state/events.db` |",
-            "| `os-capture --hook` / `os-capture record ...` | Fail-open (`exit 0`) hook/manual capture into SQLite WAL + refresh `state/live_metrics.js` |",
-            "| `os-curate [--dry-run] [--offline]` | 2-Stage nightly curator (0-tok Stage 1 -> `/tmp` isolated worktree Stage 2 -> `curate/*` branch) |",
-            "| `os-review status\\|diff\\|apply\\|reject` | Morning PR gate to inspect, merge (`--no-ff`), or reject nightly curation branches |",
+            "| `os-sync-agents [--mode safe\\|replace]` | Seed `policy.toml`, symlink `~/.local/bin/*`, sync `global-base.md` + `rules-index.md` across 4 agents |",
+            "| `os-init-project --adopt [dir]` | Host-only adoption in `policy.toml` (`0B` repo edits); `--install-hook` adds staged-blob guard preserving `pre-commit.user` |",
+            "| `os-run [--] <cmd...>` | Selective wrapper (`OS_RUN_ACTIVE=1`), applies `policy.toml` filters & `redact()`, logs `rc != 0` to `state/events.db` |",
+            "| `os-capture --hook` / `os-capture record ...` | Fail-open (`exit 0`) capture with `OS_RUN_ACTIVE=1` dedup, `policy.toml` filtering, `project_id`, and `redact()` |",
+            "| `os-curate [--dry-run] [--offline]` | 2-Stage `/tmp` worktree curator: Python -> `gates/detectors/auto_*.py`, Non-Python -> scoped rule + `gates/proposals/*.md` |",
+            "| `os-review status\\|diff\\|apply\\|reject` | Morning PR gate: inspect, merge (`--no-ff`), rebuild `global/rules/index.md`, or reject `curate/*` branches |",
             "| `os-render-docs [--stage\\|--check\\|--live-only]` | Deterministically regenerate SVGs, dashboard HTML, `README.md`, or refresh live DB metrics |",
             "| `os-dashboard [--serve] [--port 8787] [--no-open]` | Refresh live metrics and open/serve `docs/dashboard/index.html` |",
-            "| `check-router-budget [file]` | Verify `AGENTS.md` is <=500 tokens and contains zero fenced code blocks |",
+            "| `check-router-budget [--stdin] [--project-id ID] [file]` | Verify `500 warn / 800 hard / 1200 abs max` proxy budget (`policy.toml` bounds, ignores HTML comments, 0 code blocks) |",
             "| `install-scheduler [--status\\|--uninstall]` | Install/inspect OS-native 04:00 scheduler (`launchd` / `systemd` / `cron`) |",
             "",
         ]
     )
-    return "\n".join(lines)
+    return "\n".join(line.rstrip() for line in lines)
