@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ArousOS Efficiency Audit Precheck Packet",
+  "type": "object",
+  "required": ["schema_version", "generated_at", "triggered_projects", "projects"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "arousos.efficiency.packet.v1" },
+    "generated_at": { "type": "string" },
+    "policy_path": { "type": "string" },
+    "db_path": { "type": "string" },
+    "policy": {
+      "type": "object",
+      "required": ["enabled", "pr_threshold", "min_changed_lines", "suppress_days"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "pr_threshold": { "type": "integer", "minimum": 1 },
+        "min_changed_lines": { "type": "integer", "minimum": 0 },
+        "suppress_days": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "triggered_projects": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "projects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "display_name",
+          "status",
+          "triggered",
+          "suppressed",
+          "qualifying_pr_count",
+          "pr_threshold",
+          "watermark"
+        ],
+        "properties": {
+          "project_id": { "type": "string" },
+          "display_name": { "type": "string" },
+          "stack": { "type": "string" },
+          "canonical_root_redacted": { "type": "string" },
+          "status": { "type": "string", "enum": ["triggered", "below_threshold", "suppressed", "missing_dir", "error"] },
+          "triggered": { "type": "boolean" },
+          "suppressed": { "type": "boolean" },
+          "suppressed_until": { "type": "string" },
+          "qualifying_pr_count": { "type": "integer", "minimum": 0 },
+          "noise_skipped_count": { "type": "integer", "minimum": 0 },
+          "excluded_count": { "type": "integer", "minimum": 0 },
+          "pr_threshold": { "type": "integer", "minimum": 1 },
+          "min_changed_lines": { "type": "integer", "minimum": 0 },
+          "latest_pr_number": { "type": "integer", "minimum": 0 },
+          "latest_merge_sha": { "type": "string" },
+          "watermark": {
+            "type": "object",
+            "properties": {
+              "last_audited_pr": { "type": "integer" },
+              "last_audited_sha": { "type": "string" },
+              "last_audited_at": { "type": "string" }
+            }
+          },
+          "packet": {
+            "type": "object",
+            "properties": {
+              "total_tracked_loc": { "type": "integer" },
+              "monoliths_gt_500l": { "type": "array" },
+              "hotspot_files": { "type": "array" },
+              "bundle_assets_kb": { "type": "array" },
+              "events_db_summary": { "type": "object" },
+              "recent_qualifying_prs": { "type": "array" },
+              "recommended_lane": {
+                "type": "object",
+                "properties": {
+                  "catalog_id": { "type": "string" },
+                  "model": { "type": "string" },
+                  "effort": { "type": "string" },
+                  "fanout": { "type": "string", "enum": ["4-stream", "single-worker"] }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -160,8 +160,27 @@ def default_policy() -> dict[str, Any]:
                     "project_id": "orca-bots",
                     "command_regex": r"collect-friction\.mjs.*--precheck",
                     "exit_codes": [1],
-                }
+                },
+                {
+                    "project_id": "",
+                    "command_regex": r"os-efficiency-check.*--precheck",
+                    "exit_codes": [1],
+                },
             ],
+        },
+        "efficiency_audit": {
+            "enabled": True,
+            "pr_threshold": 10,
+            "min_changed_lines": 300,
+            "suppress_days": 30,
+            "exclude_labels": ["efficiency-audit", "dependencies", "automated"],
+            "exclude_branch_prefixes": [
+                "chore/efficiency-audit-",
+                "curate/",
+                "dependabot/",
+                "renovate/",
+            ],
+            "exclude_authors": ["dependabot[bot]", "renovate[bot]"],
         },
         "budgets": {
             "defaults": {
@@ -307,8 +326,38 @@ def _normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
                 projects[str(pid)] = copy.deepcopy(meta)
         policy["projects"] = projects
 
+    raw_eff = raw.get("efficiency_audit")
+    if isinstance(raw_eff, dict):
+        eff = policy["efficiency_audit"]
+        if isinstance(raw_eff.get("enabled"), bool):
+            eff["enabled"] = raw_eff["enabled"]
+        eff["pr_threshold"] = max(1, _coerce_int(raw_eff.get("pr_threshold"), eff["pr_threshold"]))
+        eff["min_changed_lines"] = max(
+            0, _coerce_int(raw_eff.get("min_changed_lines"), eff["min_changed_lines"])
+        )
+        eff["suppress_days"] = max(1, _coerce_int(raw_eff.get("suppress_days"), eff["suppress_days"]))
+        for list_key in ("exclude_labels", "exclude_branch_prefixes", "exclude_authors"):
+            raw_list = raw_eff.get(list_key)
+            if isinstance(raw_list, list):
+                eff[list_key] = [
+                    str(item).strip()
+                    for item in raw_list
+                    if isinstance(item, str) and item.strip()
+                ]
+        for k, v in raw_eff.items():
+            if k not in (
+                "enabled",
+                "pr_threshold",
+                "min_changed_lines",
+                "suppress_days",
+                "exclude_labels",
+                "exclude_branch_prefixes",
+                "exclude_authors",
+            ):
+                eff[k] = copy.deepcopy(v)
+
     for k, v in raw.items():
-        if k not in ("capture", "budgets", "projects"):
+        if k not in ("capture", "budgets", "projects", "efficiency_audit"):
             policy[k] = copy.deepcopy(v)
 
     return policy

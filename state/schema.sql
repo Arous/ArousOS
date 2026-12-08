@@ -58,5 +58,16 @@ FROM events
 WHERE curation_state = 'open'
   AND created_at >= datetime('now', '-90 days')
 GROUP BY fingerprint
-HAVING distinct_hits >= 2
-    OR max_severity = 'invariant';
+    HAVING distinct_hits >= 2
+        OR max_severity = 'invariant';
+
+CREATE TABLE IF NOT EXISTS efficiency_watermarks (
+    project_id TEXT PRIMARY KEY,
+    last_audited_pr INTEGER NOT NULL DEFAULT 0,
+    last_audited_sha TEXT NOT NULL DEFAULT '',
+    last_audited_at TEXT NOT NULL DEFAULT '',
+    last_pr_count INTEGER NOT NULL DEFAULT 0,
+    suppressed_until TEXT NOT NULL DEFAULT '',
+    suppress_reason TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);

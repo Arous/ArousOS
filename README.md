@@ -1,6 +1,6 @@
 # ArousOS v2.6 — AI-Native Personal Engineering OS
 
-`v2.6` `Zero-Lock-In` `Spec #d62332a` `Rules: 2` `Skills: 9` `Hard Gates: 1` `Proposals: 1` `Tests: 1` `Router Budget: 179/500 warn · 800 hard proxy tok (PASS)` `Python 3.11+ Stdlib` `macOS · Ubuntu · Docker` `Agents: claude · codex · oh-my-pi · agy`
+`v2.6` `Zero-Lock-In` `Spec #fdced77` `Rules: 2` `Skills: 10` `Hard Gates: 1` `Proposals: 1` `Tests: 2` `Router Budget: 179/500 warn · 800 hard proxy tok (PASS)` `Python 3.11+ Stdlib` `macOS · Ubuntu · Docker` `Agents: claude · codex · oh-my-pi · agy`
 
 Zero-Lock-In 2-Tier Single Source of Truth (`~/my-engineering-os` + host `~/.config/engineering-os/policy.toml`) for **Claude Code**, **Codex**, **Oh-My-Pi**, and **Antigravity**. Built 100% on the Python 3.11+ standard library with non-destructive `--adopt` onboarding (`0B` target repo writes), pre-storage secret/home-path redaction, worktree-invariant `project_id` tracking, indexed rule retrieval (`global/rules/index.md`), and stack-branched `/tmp` nightly curation.
 
@@ -31,7 +31,7 @@ Open the 100% self-contained interactive blueprint dashboard (with live SQLite t
 ## Auto-Synced Repository Inventory
 
 <!-- AUTO-INVENTORY:START -->
-- **Spec Hash:** `#d62332a` (`39` source files)
+- **Spec Hash:** `#fdced77` (`44` source files)
 - **Router Budget (`templates/AGENTS.router.md`):** `179 proxy tok` (`500 warn · 800 hard · 1200 abs max`, `stdlib-bpe-proxy-v2`) · `0 fenced blocks` · **PASS**
 - **Rule Index (`global/rules/index.md`):** `present` (`1` entries · `171 / 350 proxy tok`)
 
@@ -51,7 +51,7 @@ Open the 100% self-contained interactive blueprint dashboard (with live SQLite t
 | `INVARIANTS.template.md` | `templates/INVARIANTS.template.md` | 436 | Authoritative domain, architecture, and verification invariants for this repository. Read this file before modifying schemas, pub… |
 | `env.sh.template` | `templates/env.sh.template` | 190 | Personal Engineering OS — Shared Shell Environment |
 | `envrc.template` | `templates/envrc.template` | 442 | Personal Engineering OS — Git Worktree & Branch-Isolated Environment (.envrc) |
-| `policy.toml.template` | `templates/policy.toml.template` | 217 | ArousOS v2.6 Host-Only Policy Configuration |
+| `policy.toml.template` | `templates/policy.toml.template` | 318 | ArousOS v2.6 Host-Only Policy Configuration |
 
 ### Control Skills (`global/skills/*/SKILL.md`)
 
@@ -66,6 +66,7 @@ Open the 100% self-contained interactive blueprint dashboard (with live SQLite t
 | `07-re0-handoff` | `handoff` | 458 | ⑦ paperthin re0-git 커밋 인계 + 브랜치 스냅샷 — Use when ending a session, switching agents, or compacting context to emit a zero-ambiguity… |
 | `08-ssotize-audit` | `curation` | 516 | paperthin ssotize 중복 문서 단일화 — Use when rules, anti-patterns, or AGENTS.md accumulate duplicate prose or stale instructions that m… |
 | `09-os-capture` | `capture` | 595 | 수동 교정 시 4대 에이전트 공용 캡처 지침 — Use immediately whenever the user corrects an agent assumption, code pattern, or invariant violation t… |
+| `10-efficiency-audit` | `optimization` | 495 | ⑩ 범용 10배 효율화 감사·실행 — Run Read-Only 4-Stream forensic audit (tokens, turns, monoliths, I/O, bundles, OS friction) on every 10 PRs… |
 
 ### Hard Gates (`gates/detectors/*.py`)
 
@@ -88,6 +89,7 @@ Open the 100% self-contained interactive blueprint dashboard (with live SQLite t
 | `os-capture` | `yes` | Fail-open multi-agent error & learning capture CLI for Engineering OS. |
 | `os-curate` | `yes` | 2-Stage Nightly Curator: 0-token SQLite/Doc-Rot Stage 1 + isolated worktree Stage 2. |
 | `os-dashboard` | `yes` | Refresh live SQLite metrics and open or serve the ArousOS interactive HTML dashboard. |
+| `os-efficiency-check` | `yes` | Zero-token 10-PR efficiency audit watermark evaluator & diagnostic packet builder. |
 | `os-init-project` | `yes` | Adopt or scaffold Tier 2 project workspaces with zero-lock-in host registration. |
 | `os-render-docs` | `yes` | Deterministically render ArousOS SVGs, HTML dashboard, README.md, and live metrics. |
 | `os-review` | `yes` | Human-in-the-loop review gate for nightly curate/* branches. |
@@ -98,6 +100,7 @@ Open the 100% self-contained interactive blueprint dashboard (with live SQLite t
 
 | Test Module | File | Lines | Summary |
 | --- | --- | ---: | --- |
+| `test_efficiency_audit` | `tests/test_efficiency_audit.py` | 261 | Stdlib unittest suite for 10-efficiency-audit skill and os-efficiency-check CLI. |
 | `test_v26_adoption_and_capture` | `tests/test_v26_adoption_and_capture.py` | 1318 | Isolated stdlib unittest suite for ArousOS v2.6 zero-lock-in adoption, capture, and curation. |
 <!-- AUTO-INVENTORY:END -->
 

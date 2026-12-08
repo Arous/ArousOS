@@ -244,6 +244,7 @@ def _infer_skill_category(skill_id: str) -> str:
         "07-re0-handoff": "handoff",
         "08-ssotize-audit": "curation",
         "09-os-capture": "capture",
+        "10-efficiency-audit": "optimization",
     }
     return mapping.get(skill_id, "workflow")
 
@@ -1011,7 +1012,7 @@ def _render_svg_00_overview(inv: dict[str, Any]) -> str:
         f'{_esc(f"Skills ({n_skills}) & Host policy.toml")}'
         "</text>"
         f'<text x="52" y="240" font-family="{MONO_FONT}" font-size="9.3" fill="#94a3b8">'
-        f'{_esc("01..09 skills · exclusions & budget bounds")}'
+        f'{_esc(f"01..{n_skills:02d} skills · exclusions & budget bounds")}'
         "</text>"
         '<rect x="40" y="258" width="288" height="48" rx="7" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>'
         f'<text x="52" y="278" font-family="{SANS_FONT}" font-size="12" font-weight="600" fill="#e2e8f0">'
@@ -1767,7 +1768,7 @@ def _inline_uml_cmp_svg(inv: dict[str, Any]) -> str:
   <g class="uml-node" data-node-id="cmp-skills">
     <rect x="38" y="204" width="292" height="41" rx="6" fill="#0a1222" stroke="#1e293b" stroke-width="1.2"/>
     <text x="50" y="221" class="mono" font-size="10" fill="#e2e8f0">skills : global/skills/* [{c['skills']}]</text>
-    <text x="50" y="237" class="mono" font-size="9" fill="#94a3b8">01-plan-gate .. 09-os-capture</text>
+    <text x="50" y="237" class="mono" font-size="9" fill="#94a3b8">01..{c['skills']:02d} control skills (symlinked)</text>
   </g>
   <g class="uml-node" data-node-id="cmp-ledger">
     <rect x="38" y="252" width="292" height="41" rx="6" fill="#0a1222" stroke="#fbbf24" stroke-width="1.2"/>
@@ -3029,7 +3030,7 @@ window.OS_LIVE_METRICS = window.OS_LIVE_METRICS || __FALLBACK_METRICS_JSON__;
   const NODE_META = {
     "cmp-rules": { title: "Tier 1 Global Rules & Index", desc: "global/rules/index.md 온디맨드 인덱스(<=25 항목, <=350 proxy tok)와 Bad/Good + delete_cond 규칙 저장소.", file: "global/rules/index.md", skill: "08-ssotize-audit" },
     "cmp-policy": { title: "Host-Only Policy Authority", desc: "외부 저장소를 수정하지 않고 ~/.config/engineering-os/policy.toml에서 데몬/종료코드 제외, 500/800/1200 한도, --adopt 등록을 통제합니다.", file: "templates/policy.toml.template", skill: "04-impact-check" },
-    "cmp-skills": { title: "Control Skills (01..09)", desc: "4대 에이전트에 심볼릭 링크로 배포되는 9개 제어 프롬프트 스킬.", file: "global/skills/01-plan-gate/SKILL.md", skill: "01-plan-gate" },
+    "cmp-skills": { title: "Control Skills (01..__SKILLS_COUNT__)", desc: "4대 에이전트에 심볼릭 링크로 배포되는 __SKILLS_COUNT__개 제어 프롬프트 스킬.", file: "global/skills/01-plan-gate/SKILL.md", skill: "01-plan-gate" },
     "cmp-ledger": { title: "SQLite WAL Event Ledger", desc: "redact_sensitive_text() 적용 + git-common-dir 기반 project_id로 워크트리 통합 집계하는 events/rule_registry 스키마.", file: "state/schema.sql", skill: "09-os-capture" },
     "cmp-renderer": { title: "Zero-Rot Docs Renderer", desc: "실제 디스크/스테이지 인벤토리를 스캔해 4종 SVG, 대시보드 HTML, README를 동기화합니다.", file: "bin/os-render-docs", skill: "08-ssotize-audit" },
     "cmp-gates": { title: "Hard Gate AST Detectors", desc: "Python 스택의 반복 위반(3회+ 또는 invariant)을 결정론적 AST 검사로 차단합니다.", file: "gates/detectors/check_layer_boundary.py", skill: "04-impact-check" },
