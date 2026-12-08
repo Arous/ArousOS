@@ -1490,14 +1490,28 @@ def git_run(
     repo_root: Path,
     args: list[str],
     check: bool = False,
+    timeout: float | None = 30.0,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a git command rooted at repo_root."""
-    return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        capture_output=True,
-        text=True,
-        check=check,
-    )
+    """Run a git command rooted at repo_root with timeout and UTF-8 replacement."""
+    cmd = ["git", "-C", str(repo_root), *args]
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=check,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if check:
+            raise
+        return subprocess.CompletedProcess(
+            cmd,
+            124,
+            exc.stdout or "" if isinstance(exc.stdout, str) else "",
+            f"git command timed out after {timeout}s",
+        )
 
 
 def record_event(

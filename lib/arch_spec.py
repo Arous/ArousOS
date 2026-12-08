@@ -74,6 +74,7 @@ _KEY_INSPECTOR_FILES: tuple[tuple[str, str, str], ...] = (
     ("bin/os-render-docs", "tier1", "CLI Binaries"),
     ("bin/os-sync-agents", "tier1", "CLI Binaries"),
     ("bin/os-init-project", "tier1", "CLI Binaries"),
+    ("bin/os-efficiency-check", "tier1", "CLI Binaries"),
     ("bin/os-review", "tier1", "CLI Binaries"),
     ("bin/os-dashboard", "tier1", "CLI Binaries"),
     ("bin/check-router-budget", "tier1", "CLI Binaries"),

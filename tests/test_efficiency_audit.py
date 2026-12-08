@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -103,7 +104,11 @@ class TestEfficiencyAuditIntegration(unittest.TestCase):
 
     def test_os_sync_agents_links_10th_skill_and_bin(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            home_dir = Path(tmp) / "home"
+            tmp_path = Path(tmp)
+            sandbox = tmp_path / "repo_sandbox"
+            for sub in ("bin", "global", "lib", "templates", "adapters"):
+                shutil.copytree(REPO_ROOT / sub, sandbox / sub)
+            home_dir = tmp_path / "home"
             home_dir.mkdir(parents=True)
             # Pre-create ~/.claude/skills with an existing external skill to test safe-merge mode
             existing_skill = home_dir / ".claude" / "skills" / "custom-user-skill"
@@ -111,7 +116,7 @@ class TestEfficiencyAuditIntegration(unittest.TestCase):
             (existing_skill / "SKILL.md").write_text("# custom\n", encoding="utf-8")
 
             res = subprocess.run(
-                [sys.executable, str(SYNC_BIN), "--repo-root", str(REPO_ROOT), "--home", str(home_dir), "--mode", "safe", "--skip-shell-rc", "--quiet"],
+                [sys.executable, str(sandbox / "bin" / "os-sync-agents"), "--repo-root", str(sandbox), "--home", str(home_dir), "--mode", "safe", "--skip-shell-rc", "--quiet"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -129,6 +134,42 @@ class TestEfficiencyAuditIntegration(unittest.TestCase):
                 self.assertTrue(agent_skills.is_file(), f"Missing skill file at {agent_skills}")
             seeded_policy = load_policy(home_dir / ".config" / "engineering-os" / "policy.toml")
             self.assertEqual(seeded_policy["efficiency_audit"]["pr_threshold"], 10)
+
+            # Verify upgrading an existing v2.6 policy.toml merges [efficiency_audit] and exit-1 ignore rule without dropping existing rules
+            legacy_home = tmp_path / "legacy_home"
+            legacy_cfg = legacy_home / ".config" / "engineering-os"
+            legacy_cfg.mkdir(parents=True)
+            legacy_policy = legacy_cfg / "policy.toml"
+            legacy_policy.write_text(
+                '[capture]\n'
+                'exclude_paths = ["~/.orca/bots/**"]\n'
+                '[[capture.ignore_exit_rules]]\n'
+                'project_id = "orca-bots"\n'
+                'command_regex = "collect-friction\\\\.mjs.*--precheck"\n'
+                'exit_codes = [1]\n'
+                '[projects.my_app]\n'
+                'canonical_root = "~/work/my_app"\n',
+                encoding="utf-8",
+            )
+            up = subprocess.run(
+                [sys.executable, str(sandbox / "bin" / "os-sync-agents"), "--repo-root", str(sandbox), "--home", str(legacy_home), "--mode", "safe", "--skip-shell-rc", "--quiet"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(up.returncode, 0, up.stderr)
+            upgraded = load_policy(legacy_policy)
+            self.assertEqual(upgraded["efficiency_audit"]["pr_threshold"], 10)
+            self.assertIn("my_app", upgraded["projects"])
+            self.assertTrue(
+                should_ignore_capture(
+                    upgraded,
+                    cwd=tmp_path,
+                    project_id="my_app",
+                    command="python3 ~/my-engineering-os/bin/os-efficiency-check --precheck",
+                    exit_code=1,
+                )
+            )
 
     def test_ten_pr_watermark_noise_filter_packet_and_suppress(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -200,8 +241,19 @@ class TestEfficiencyAuditIntegration(unittest.TestCase):
             self.assertEqual(entry["excluded_count"], 1)
             self.assertFalse(entry["triggered"])
 
-            # Add 10th qualifying PR (#14 >= 300 lines) -> precheck MUST exit 0 + emit packet!
-            _add_pr_commit(sample_repo, 14, "src/mod_1.py", 560)
+            # Add 10th qualifying PR (#14 >= 300 lines) as a true 2-parent merge commit -> precheck MUST exit 0 + hotspot_files populated + <= 12KB!
+            _git(sample_repo, "checkout", "-b", "feat/merge-hotspot-test")
+            mod1 = sample_repo / "src" / "mod_1.py"
+            mod1.write_text("\n".join(f"merge_line_{i} = {i}" for i in range(560)) + "\n", encoding="utf-8")
+            _git(sample_repo, "add", "-A")
+            _git(sample_repo, "commit", "-m", "work on feature branch")
+            _git(sample_repo, "checkout", "main")
+            mr = _git(sample_repo, "merge", "--no-ff", "feat/merge-hotspot-test", "-m", "Merge pull request #14 from org/feat-hotspot")
+            self.assertEqual(mr.returncode, 0, mr.stderr)
+
+            # Also merge an out-of-order lower PR number (#5) after #14 -> watermark is still at init, so total qualifying becomes 11
+            _add_pr_commit(sample_repo, 5, "src/out_of_order.py", 350)
+
             pre2 = subprocess.run(
                 [sys.executable, str(EFF_BIN), "--precheck", "--offline"],
                 env=env,
@@ -210,15 +262,37 @@ class TestEfficiencyAuditIntegration(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(pre2.returncode, 0, pre2.stderr)
+            self.assertLessEqual(len(pre2.stdout.encode("utf-8")), 12288)
             packet_out = json.loads(pre2.stdout)
             self.assertEqual(packet_out["triggered_projects"], [pid])
             pkt = packet_out["projects"][0]["packet"]
             self.assertEqual(pkt["recommended_lane"]["model"], "gemini-4-neon-high")
             self.assertEqual(pkt["recommended_lane"]["effort"], "high")
             self.assertTrue(any(m["file"] == "src/mod_1.py" for m in pkt["monoliths_gt_500l"]))
+            self.assertTrue(any(h["file"] == "src/mod_1.py" for h in pkt["hotspot_files"]))
             self.assertTrue(all(str(home_dir) not in pre2.stdout for _ in [1]))
 
-            # Mark audited -> watermark resets count to 0 -> precheck exits 1
+            # Mark audited at explicit PR #14 (higher number) while SHA is BEFORE an out-of-order #5 commit
+            _mark_base = _git(sample_repo, "rev-parse", "HEAD~1").stdout.strip()
+            mark_mid = subprocess.run(
+                [sys.executable, str(EFF_BIN), "--mark-audited", pid, "--pr", "14", "--sha", _mark_base],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(mark_mid.returncode, 0, mark_mid.stderr)
+            st_ooo = subprocess.run(
+                [sys.executable, str(EFF_BIN), "--json", "--offline"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(st_ooo.returncode, 0, st_ooo.stderr)
+            self.assertEqual(json.loads(st_ooo.stdout)["projects"][0]["qualifying_pr_count"], 1)
+
+            # Mark audited to current HEAD -> watermark resets count to 0 -> precheck exits 1
             mark = subprocess.run(
                 [sys.executable, str(EFF_BIN), "--mark-audited", pid, "--offline"],
                 env=env,

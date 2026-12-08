@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+import tomllib
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,13 @@ _REPO_HINT = Path(__file__).resolve().parent.parent
 if str(_REPO_HINT) not in sys.path:
     sys.path.insert(0, str(_REPO_HINT))
 
-from lib.common import resolve_repo_root, write_atomic_if_changed  # noqa: E402
+from lib.common import (  # noqa: E402
+    default_policy,
+    load_policy,
+    resolve_repo_root,
+    save_policy_atomic,
+    write_atomic_if_changed,
+)
 
 MARKER_START = "<!-- engineering-os:start -->"
 MARKER_END = "<!-- engineering-os:end -->"
@@ -346,11 +353,44 @@ def _sync_rules_index(index_src: Path, agent_dir: Path, ts: str) -> str:
     return _ensure_symlink(index_src, agent_dir / INDEX_FILENAME, ts)
 
 
-def _sync_policy_template(repo_root: Path, home: Path) -> str:
+def _sync_policy_template(repo_root: Path, home: Path, ts: str = "") -> str:
     config_dir = home / ".config" / "engineering-os"
     policy_path = config_dir / "policy.toml"
     if os.path.lexists(policy_path):
-        return f"unchanged {policy_path}"
+        try:
+            raw_text = policy_path.read_text(encoding="utf-8")
+            parsed = tomllib.loads(raw_text)
+        except (OSError, tomllib.TOMLDecodeError):
+            return f"unchanged (parse_error) {policy_path}"
+
+        defaults = default_policy()
+        raw_eff = parsed.get("efficiency_audit")
+        eff_keys = set(defaults["efficiency_audit"].keys())
+        missing_eff = not isinstance(raw_eff, dict) or not eff_keys.issubset(set(raw_eff.keys()))
+
+        raw_capture = parsed.get("capture")
+        raw_rules = raw_capture.get("ignore_exit_rules") if isinstance(raw_capture, dict) else None
+        has_eff_ignore = isinstance(raw_rules, list) and any(
+            isinstance(r, dict) and "os-efficiency-check" in str(r.get("command_regex") or "")
+            for r in raw_rules
+        )
+
+        if not missing_eff and has_eff_ignore:
+            return f"unchanged {policy_path}"
+
+        merged = load_policy(policy_path)
+        if not has_eff_ignore:
+            merged["capture"]["ignore_exit_rules"].append(
+                {
+                    "project_id": "",
+                    "command_regex": "os-efficiency-check.*--precheck",
+                    "exit_codes": [1],
+                }
+            )
+        backup = _unique_backup_path(policy_path, ts or datetime.now().strftime("%Y%m%d-%H%M%S"))
+        shutil.copy2(policy_path, backup)
+        save_policy_atomic(merged, policy_path)
+        return f"merged {policy_path}"
 
     config_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(config_dir, 0o700)
@@ -556,7 +596,7 @@ def sync_all(
     bin_linked, bin_unchanged = _sync_bin_links(repo_root, home, ts)
     summary: list[str] = [f"bin symlinks: linked={bin_linked}, unchanged={bin_unchanged}"]
 
-    policy_status = _sync_policy_template(repo_root, home)
+    policy_status = _sync_policy_template(repo_root, home, ts)
     summary.append(f"policy.toml: {policy_status}")
 
     # 1. Claude Code (~/.claude)

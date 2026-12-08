@@ -31,7 +31,10 @@ from lib.common import (  # noqa: E402
 )
 
 SCHEMA_VERSION = "arousos.efficiency.packet.v1"
+MAX_PACKET_BYTES = 12288
 _PR_SUBJECT_RE = re.compile(r"(?:\(#(\d+)\)\s*$|Merge pull request #(\d+)\b)")
+_MERGE_BRANCH_RE = re.compile(r"Merge pull request #\d+ from [^/\s]+/(\S+)")
+_LOG_MARKER = "__EFF_PR__"
 _SKIP_EXTS = frozenset(
     {
         ".png",
@@ -252,21 +255,20 @@ def _fetch_prs_via_gh(project_dir: Path, base_branch: str) -> list[dict[str, Any
     return prs
 
 
-def _git_commit_changed_lines(project_dir: Path, sha: str) -> int:
-    res = git_run(project_dir, ["show", "--numstat", "--format=", sha])
-    if res.returncode != 0:
-        return 0
-    total = 0
-    for line in res.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) < 3:
-            continue
-        add_s, del_s = parts[0].strip(), parts[1].strip()
-        if add_s.isdigit():
-            total += int(add_s)
-        if del_s.isdigit():
-            total += int(del_s)
-    return total
+def _is_ancestor(project_dir: Path, ancestor: str, descendant: str) -> bool | None:
+    if not ancestor or not descendant:
+        return False
+    res = git_run(project_dir, ["merge-base", "--is-ancestor", ancestor, descendant])
+    if res.returncode == 0:
+        return True
+    if res.returncode == 1:
+        return False
+    return None
+
+
+def _extract_head_ref(subject: str) -> str:
+    match = _MERGE_BRANCH_RE.search(subject)
+    return match.group(1) if match else ""
 
 
 def _fetch_prs_via_git(
@@ -274,44 +276,78 @@ def _fetch_prs_via_git(
     base_branch: str,
     last_sha: str,
 ) -> tuple[list[dict[str, Any]], bool]:
-    rev_range = base_branch
+    rev_target = base_branch
     if git_run(project_dir, ["rev-parse", "--verify", base_branch]).returncode != 0:
-        rev_range = "HEAD"
+        rev_target = "HEAD"
+
     used_sha_range = False
-    if last_sha and git_run(project_dir, ["cat-file", "-e", f"{last_sha}^{{commit}}"]).returncode == 0:
-        rev_range = f"{last_sha}..{rev_range}"
+    rev_range = rev_target
+    if (
+        last_sha
+        and git_run(project_dir, ["cat-file", "-e", f"{last_sha}^{{commit}}"]).returncode == 0
+        and _is_ancestor(project_dir, last_sha, rev_target) is True
+    ):
+        rev_range = f"{last_sha}..{rev_target}"
         used_sha_range = True
 
     log_res = git_run(
         project_dir,
-        ["log", "--first-parent", "-n", "120", "--format=%H\t%cI\t%an\t%s", rev_range],
+        [
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--first-parent",
+            "-n",
+            "120",
+            "-m",
+            "--numstat",
+            f"--format={_LOG_MARKER}%H%x09%cI%x09%an%x09%s",
+            rev_range,
+        ],
     )
     if log_res.returncode != 0 or not log_res.stdout.strip():
         return ([], used_sha_range)
 
     prs: list[dict[str, Any]] = []
+    current_pr: dict[str, Any] | None = None
     for row in log_res.stdout.splitlines():
-        cols = row.split("\t", 3)
-        if len(cols) < 4:
-            continue
-        sha, merged_at, author, subject = cols
-        m = _PR_SUBJECT_RE.search(subject)
-        if not m:
-            continue
-        pr_num = int(m.group(1) or m.group(2))
-        changed = _git_commit_changed_lines(project_dir, sha)
-        prs.append(
-            {
+        if row.startswith(_LOG_MARKER):
+            if current_pr is not None:
+                prs.append(current_pr)
+                current_pr = None
+            cols = row[len(_LOG_MARKER) :].split("\t", 3)
+            if len(cols) < 4:
+                continue
+            sha, merged_at, author, subject = cols
+            m = _PR_SUBJECT_RE.search(subject)
+            if not m:
+                continue
+            pr_num = int(m.group(1) or m.group(2))
+            current_pr = {
                 "number": pr_num,
                 "title": subject,
                 "merged_at": merged_at,
                 "sha": sha,
-                "changed_lines": changed,
+                "changed_lines": 0,
                 "labels": [],
-                "head_ref": "",
+                "head_ref": _extract_head_ref(subject),
                 "author": author.strip().lower(),
             }
-        )
+            continue
+
+        if current_pr is None or not row.strip():
+            continue
+        parts = row.split("\t")
+        if len(parts) < 3:
+            continue
+        add_s, del_s = parts[0].strip(), parts[1].strip()
+        if add_s.isdigit():
+            current_pr["changed_lines"] += int(add_s)
+        if del_s.isdigit():
+            current_pr["changed_lines"] += int(del_s)
+
+    if current_pr is not None:
+        prs.append(current_pr)
     return (prs, used_sha_range)
 
 
@@ -319,6 +355,7 @@ def _filter_prs(
     prs: list[dict[str, Any]],
     *,
     project_dir: Path,
+    base_branch: str,
     used_sha_range: bool,
     watermark: dict[str, Any],
     adopted_at: str,
@@ -326,13 +363,18 @@ def _filter_prs(
 ) -> tuple[list[dict[str, Any]], int, int]:
     last_pr = int(watermark.get("last_audited_pr") or 0)
     last_sha = str(watermark.get("last_audited_sha") or "")
+    rev_target = base_branch
+    if git_run(project_dir, ["rev-parse", "--verify", base_branch]).returncode != 0:
+        rev_target = "HEAD"
+
     has_valid_last_sha = bool(
         last_sha and git_run(project_dir, ["cat-file", "-e", f"{last_sha}^{{commit}}"]).returncode == 0
     )
+    last_is_ancestor = has_valid_last_sha and (_is_ancestor(project_dir, last_sha, rev_target) is True)
     cutoff_dt = _parse_iso(watermark.get("last_audited_at")) or _parse_iso(adopted_at)
     min_lines = int(eff_policy.get("min_changed_lines", 300))
     excl_labels = {s.lower() for s in eff_policy.get("exclude_labels", [])}
-    excl_branches = tuple(eff_policy.get("exclude_branch_prefixes", []))
+    excl_branches = tuple(s.lower() for s in eff_policy.get("exclude_branch_prefixes", []))
     excl_authors = {s.lower() for s in eff_policy.get("exclude_authors", [])}
 
     qualifying: list[dict[str, Any]] = []
@@ -342,30 +384,34 @@ def _filter_prs(
     for pr in prs:
         num = int(pr.get("number") or 0)
         sha = str(pr.get("sha") or "")
-        if last_pr > 0 and num <= last_pr:
-            continue
         if last_sha and sha == last_sha:
             continue
+
+        m_dt = _parse_iso(pr.get("merged_at"))
+        fallback_seen = (last_pr > 0 and num > 0 and num <= last_pr) or (
+            cutoff_dt is not None and m_dt is not None and m_dt <= cutoff_dt
+        )
         if not used_sha_range:
-            if has_valid_last_sha and sha:
-                anc = git_run(project_dir, ["merge-base", "--is-ancestor", sha, last_sha])
-                if anc.returncode == 0:
+            if last_is_ancestor and sha:
+                anc = _is_ancestor(project_dir, sha, last_sha)
+                if anc is True:
                     continue
-            elif last_pr <= 0 and cutoff_dt is not None:
-                m_dt = _parse_iso(pr.get("merged_at"))
-                if m_dt is not None and m_dt <= cutoff_dt:
+                if anc is None and fallback_seen:
                     continue
+            elif fallback_seen:
+                continue
 
         labels = {str(lbl).lower() for lbl in (pr.get("labels") or [])}
         head_ref = str(pr.get("head_ref") or "")
+        head_ref_l = head_ref.lower()
         title = str(pr.get("title") or "")
         author = str(pr.get("author") or "").lower()
 
         if (
             (labels & excl_labels)
-            or any(head_ref.startswith(pref) for pref in excl_branches)
+            or any(head_ref_l.startswith(pref) for pref in excl_branches)
             or author in excl_authors
-            or "efficiency-audit" in head_ref.lower()
+            or "efficiency-audit" in head_ref_l
             or "[efficiency-audit-skip]" in title.lower()
         ):
             excluded += 1
@@ -387,11 +433,13 @@ def _scan_codebase_packet(
     qualifying_prs: list[dict[str, Any]],
     conn: sqlite3.Connection,
 ) -> dict[str, Any]:
-    ls_res = git_run(project_dir, ["ls-files"])
+    ls_res = git_run(project_dir, ["ls-files", "-z"])
     total_loc = 0
     monoliths: list[dict[str, Any]] = []
     if ls_res.returncode == 0:
-        for rel in ls_res.stdout.splitlines():
+        for rel in ls_res.stdout.split("\0"):
+            if not rel:
+                continue
             p = Path(rel)
             if any(part in _SKIP_PARTS for part in p.parts):
                 continue
@@ -419,7 +467,10 @@ def _scan_codebase_packet(
         sha = str(pr.get("sha") or "")
         if not sha:
             continue
-        changed_res = git_run(project_dir, ["show", "--name-only", "--format=", sha])
+        changed_res = git_run(
+            project_dir,
+            ["-c", "core.quotePath=false", "show", "-m", "--first-parent", "--name-only", "--format=", sha],
+        )
         if changed_res.returncode != 0:
             continue
         for fpath in changed_res.stdout.splitlines():
@@ -433,10 +484,13 @@ def _scan_codebase_packet(
     ]
 
     bundle_assets: list[dict[str, Any]] = []
-    for candidate_dist in project_dir.rglob("dist"):
-        if any(part in {"node_modules", ".venv", ".git"} for part in candidate_dist.parts):
+    walk_skip = _SKIP_PARTS - {"dist"}
+    for cur_root, dirnames, _filenames in os.walk(project_dir, followlinks=False, onerror=lambda _: None):
+        dirnames[:] = [d for d in dirnames if d not in walk_skip]
+        if Path(cur_root).name != "dist":
             continue
-        assets_dir = candidate_dist / "assets"
+        dirnames[:] = []
+        assets_dir = Path(cur_root) / "assets"
         if not assets_dir.is_dir():
             continue
         for js_file in assets_dir.glob("*.js"):
@@ -458,8 +512,8 @@ def _scan_codebase_packet(
         open_events = int(row_open["cnt"] or 0) if row_open else 0
         row_cand = conn.execute(
             "SELECT COUNT(*) AS cnt FROM v_promotion_candidates "
-            "WHERE project_ids = ? OR ',' || project_ids || ',' LIKE ?",
-            (project_id, f"%,{project_id},%"),
+            "WHERE instr(',' || project_ids || ',', ',' || ? || ',') > 0",
+            (project_id,),
         ).fetchone()
         candidates_90d = int(row_cand["cnt"] or 0) if row_cand else 0
     except sqlite3.Error:
@@ -557,6 +611,7 @@ def _evaluate_project(
     qualifying, noise_skipped, excluded = _filter_prs(
         prs,
         project_dir=expanded,
+        base_branch=base_branch,
         used_sha_range=used_sha_range,
         watermark=watermark,
         adopted_at=adopted_at,
@@ -588,14 +643,46 @@ def _evaluate_project(
 
 
 def _detect_head_baseline(project_dir: Path, offline: bool) -> tuple[int, str]:
-    head_res = git_run(project_dir, ["rev-parse", "HEAD"])
-    head_sha = head_res.stdout.strip() if head_res.returncode == 0 else ""
     base_branch = _detect_default_base_branch(project_dir)
+    base_res = git_run(project_dir, ["rev-parse", "--verify", base_branch])
+    if base_res.returncode != 0:
+        base_res = git_run(project_dir, ["rev-parse", "HEAD"])
+    head_sha = base_res.stdout.strip() if base_res.returncode == 0 else ""
     prs = None if offline else _fetch_prs_via_gh(project_dir, base_branch)
     if prs is None:
         prs, _ = _fetch_prs_via_git(project_dir, base_branch, "")
     max_pr = max((int(p.get("number") or 0) for p in prs), default=0)
     return (max_pr, head_sha)
+
+
+def _enforce_packet_budget(payload: dict[str, Any], max_bytes: int = MAX_PACKET_BYTES) -> str:
+    rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+    if len(rendered.encode("utf-8")) <= max_bytes:
+        return rendered
+
+    for pr_limit, mon_limit, hot_limit, bun_limit in (
+        (6, 6, 6, 3),
+        (3, 4, 4, 2),
+        (1, 2, 2, 1),
+        (0, 1, 1, 0),
+        (0, 0, 0, 0),
+    ):
+        for entry in payload.get("projects", []):
+            pkt = entry.get("packet")
+            if not isinstance(pkt, dict):
+                continue
+            pkt["recent_qualifying_prs"] = list(pkt.get("recent_qualifying_prs", []))[-pr_limit:] if pr_limit else []
+            pkt["monoliths_gt_500l"] = list(pkt.get("monoliths_gt_500l", []))[:mon_limit]
+            pkt["hotspot_files"] = list(pkt.get("hotspot_files", []))[:hot_limit]
+            pkt["bundle_assets_kb"] = list(pkt.get("bundle_assets_kb", []))[:bun_limit]
+        rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+        if len(rendered.encode("utf-8")) <= max_bytes:
+            return rendered
+        compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if len(compact.encode("utf-8")) <= max_bytes:
+            return compact
+
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def main() -> int:
@@ -627,7 +714,7 @@ def main() -> int:
         db_path = Path(args.db).expanduser() if args.db else get_db_path(repo_root)
         eff_policy = dict(policy.get("efficiency_audit") or {})
         projects = dict(policy.get("projects") or {})
-    except BaseException as exc:
+    except Exception as exc:
         print(json.dumps({"ok": False, "error": redact_sensitive_text(str(exc))}), file=sys.stderr)
         return 2
 
@@ -701,7 +788,7 @@ def main() -> int:
                 conn,
                 pid,
                 suppressed_until=until_iso,
-                suppress_reason=str(args.reason or "rejected")[:120],
+                suppress_reason=redact_sensitive_text(str(args.reason or "rejected"))[:120],
             )
             print(json.dumps({"ok": True, "project_id": pid, "watermark": wm}, ensure_ascii=False, indent=2))
             return 0
@@ -711,14 +798,27 @@ def main() -> int:
         include_packet = bool(args.as_json and not args.precheck)
 
         for pid, meta in sorted(projects.items()):
-            entry = _evaluate_project(
-                project_id=pid,
-                proj_meta=meta if isinstance(meta, dict) else {},
-                eff_policy=eff_policy,
-                conn=conn,
-                offline=args.offline,
-                include_packet=include_packet,
-            )
+            try:
+                entry = _evaluate_project(
+                    project_id=pid,
+                    proj_meta=meta if isinstance(meta, dict) else {},
+                    eff_policy=eff_policy,
+                    conn=conn,
+                    offline=args.offline,
+                    include_packet=include_packet,
+                )
+            except Exception as exc:
+                entry = {
+                    "project_id": pid,
+                    "display_name": redact_sensitive_text(pid),
+                    "status": "error",
+                    "triggered": False,
+                    "suppressed": False,
+                    "qualifying_pr_count": 0,
+                    "pr_threshold": int(eff_policy.get("pr_threshold", 10)),
+                    "watermark": {"last_audited_pr": 0, "last_audited_sha": "", "last_audited_at": ""},
+                    "error": redact_sensitive_text(str(exc)),
+                }
             entries.append(entry)
             if entry["triggered"]:
                 triggered_ids.append(pid)
@@ -744,13 +844,13 @@ def main() -> int:
                     **payload,
                     "projects": [e for e in entries if e["triggered"]],
                 }
-                print(json.dumps(precheck_out, ensure_ascii=False, indent=2))
+                print(_enforce_packet_budget(precheck_out))
                 return 0
             return 1
 
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(_enforce_packet_budget(payload))
         return 0
-    except BaseException as exc:
+    except Exception as exc:
         print(
             json.dumps(
                 {"ok": False, "error": redact_sensitive_text(str(exc))},

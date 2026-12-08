@@ -1,6 +1,6 @@
 # ArousOS v2.6 — AI-Native Personal Engineering OS
 
-`v2.6` `Zero-Lock-In` `Spec #fdced77` `Rules: 2` `Skills: 10` `Hard Gates: 1` `Proposals: 1` `Tests: 2` `Router Budget: 179/500 warn · 800 hard proxy tok (PASS)` `Python 3.11+ Stdlib` `macOS · Ubuntu · Docker` `Agents: claude · codex · oh-my-pi · agy`
+`v2.6` `Zero-Lock-In` `Spec #cdda894` `Rules: 2` `Skills: 10` `Hard Gates: 1` `Proposals: 1` `Tests: 2` `Router Budget: 179/500 warn · 800 hard proxy tok (PASS)` `Python 3.11+ Stdlib` `macOS · Ubuntu · Docker` `Agents: claude · codex · oh-my-pi · agy`
 
 Zero-Lock-In 2-Tier Single Source of Truth (`~/my-engineering-os` + host `~/.config/engineering-os/policy.toml`) for **Claude Code**, **Codex**, **Oh-My-Pi**, and **Antigravity**. Built 100% on the Python 3.11+ standard library with non-destructive `--adopt` onboarding (`0B` target repo writes), pre-storage secret/home-path redaction, worktree-invariant `project_id` tracking, indexed rule retrieval (`global/rules/index.md`), and stack-branched `/tmp` nightly curation.
 
@@ -31,7 +31,7 @@ Open the 100% self-contained interactive blueprint dashboard (with live SQLite t
 ## Auto-Synced Repository Inventory
 
 <!-- AUTO-INVENTORY:START -->
-- **Spec Hash:** `#fdced77` (`44` source files)
+- **Spec Hash:** `#cdda894` (`44` source files)
 - **Router Budget (`templates/AGENTS.router.md`):** `179 proxy tok` (`500 warn · 800 hard · 1200 abs max`, `stdlib-bpe-proxy-v2`) · `0 fenced blocks` · **PASS**
 - **Rule Index (`global/rules/index.md`):** `present` (`1` entries · `171 / 350 proxy tok`)
 
@@ -100,7 +100,7 @@ Open the 100% self-contained interactive blueprint dashboard (with live SQLite t
 
 | Test Module | File | Lines | Summary |
 | --- | --- | ---: | --- |
-| `test_efficiency_audit` | `tests/test_efficiency_audit.py` | 261 | Stdlib unittest suite for 10-efficiency-audit skill and os-efficiency-check CLI. |
+| `test_efficiency_audit` | `tests/test_efficiency_audit.py` | 335 | Stdlib unittest suite for 10-efficiency-audit skill and os-efficiency-check CLI. |
 | `test_v26_adoption_and_capture` | `tests/test_v26_adoption_and_capture.py` | 1318 | Isolated stdlib unittest suite for ArousOS v2.6 zero-lock-in adoption, capture, and curation. |
 <!-- AUTO-INVENTORY:END -->
 

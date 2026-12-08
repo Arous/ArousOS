@@ -42,6 +42,8 @@
           "stack": { "type": "string" },
           "canonical_root_redacted": { "type": "string" },
           "status": { "type": "string", "enum": ["triggered", "below_threshold", "suppressed", "missing_dir", "error"] },
+          "source": { "type": "string" },
+          "error": { "type": "string" },
           "triggered": { "type": "boolean" },
           "suppressed": { "type": "boolean" },
           "suppressed_until": { "type": "string" },
@@ -64,6 +66,7 @@
             "type": "object",
             "properties": {
               "total_tracked_loc": { "type": "integer" },
+              "monolith_count_gt_500l": { "type": "integer" },
               "monoliths_gt_500l": { "type": "array" },
               "hotspot_files": { "type": "array" },
               "bundle_assets_kb": { "type": "array" },
