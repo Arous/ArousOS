@@ -1,0 +1,868 @@
+#!/usr/bin/env python3
+"""Zero-token 10-PR efficiency audit watermark evaluator & diagnostic packet builder."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+from typing import Any
+
+_REPO_HINT = Path(__file__).resolve().parent.parent
+if str(_REPO_HINT) not in sys.path:
+    sys.path.insert(0, str(_REPO_HINT))
+
+from lib.common import (  # noqa: E402
+    connect_db,
+    get_db_path,
+    git_run,
+    load_policy,
+    redact_sensitive_text,
+    resolve_policy_path,
+    resolve_repo_root,
+)
+
+SCHEMA_VERSION = "arousos.efficiency.packet.v1"
+MAX_PACKET_BYTES = 12288
+_PR_SUBJECT_RE = re.compile(r"(?:\(#(\d+)\)\s*$|Merge pull request #(\d+)\b)")
+_MERGE_BRANCH_RE = re.compile(r"Merge pull request #\d+ from [^/\s]+/(\S+)")
+_LOG_MARKER = "__EFF_PR__"
+_SKIP_EXTS = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".svg",
+        ".mp3",
+        ".wav",
+        ".ogg",
+        ".mp4",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".pdf",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".sqlite",
+        ".sqlite3",
+        ".db",
+        ".pyc",
+        ".lock",
+    }
+)
+_SKIP_NAMES = frozenset({"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock"})
+_SKIP_PARTS = frozenset({"node_modules", ".venv", "venv", "dist", "build", ".git", "__pycache__"})
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _utc_iso(dt: datetime | None = None) -> str:
+    val = dt if dt is not None else _utc_now()
+    return val.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso(raw: str | None) -> datetime | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _ensure_watermark_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS efficiency_watermarks (
+            project_id TEXT PRIMARY KEY,
+            last_audited_pr INTEGER NOT NULL DEFAULT 0,
+            last_audited_sha TEXT NOT NULL DEFAULT '',
+            last_audited_at TEXT NOT NULL DEFAULT '',
+            last_pr_count INTEGER NOT NULL DEFAULT 0,
+            suppressed_until TEXT NOT NULL DEFAULT '',
+            suppress_reason TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        """
+    )
+
+
+def _get_watermark(conn: sqlite3.Connection, project_id: str) -> dict[str, Any]:
+    _ensure_watermark_table(conn)
+    row = conn.execute(
+        "SELECT project_id, last_audited_pr, last_audited_sha, last_audited_at, "
+        "last_pr_count, suppressed_until, suppress_reason FROM efficiency_watermarks "
+        "WHERE project_id = ?",
+        (project_id,),
+    ).fetchone()
+    if row is None:
+        return {
+            "exists": False,
+            "last_audited_pr": 0,
+            "last_audited_sha": "",
+            "last_audited_at": "",
+            "last_pr_count": 0,
+            "suppressed_until": "",
+            "suppress_reason": "",
+        }
+    return {
+        "exists": True,
+        "last_audited_pr": int(row["last_audited_pr"] or 0),
+        "last_audited_sha": str(row["last_audited_sha"] or ""),
+        "last_audited_at": str(row["last_audited_at"] or ""),
+        "last_pr_count": int(row["last_pr_count"] or 0),
+        "suppressed_until": str(row["suppressed_until"] or ""),
+        "suppress_reason": str(row["suppress_reason"] or ""),
+    }
+
+
+def _upsert_watermark(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    last_audited_pr: int | None = None,
+    last_audited_sha: str | None = None,
+    last_audited_at: str | None = None,
+    last_pr_count: int | None = None,
+    suppressed_until: str | None = None,
+    suppress_reason: str | None = None,
+) -> dict[str, Any]:
+    cur = _get_watermark(conn, project_id)
+    new_pr = cur["last_audited_pr"] if last_audited_pr is None else max(0, int(last_audited_pr))
+    new_sha = cur["last_audited_sha"] if last_audited_sha is None else str(last_audited_sha)
+    new_at = cur["last_audited_at"] if last_audited_at is None else str(last_audited_at)
+    new_cnt = cur["last_pr_count"] if last_pr_count is None else max(0, int(last_pr_count))
+    new_sup = cur["suppressed_until"] if suppressed_until is None else str(suppressed_until)
+    new_rsn = cur["suppress_reason"] if suppress_reason is None else str(suppress_reason)
+
+    conn.execute(
+        """
+        INSERT INTO efficiency_watermarks (
+            project_id, last_audited_pr, last_audited_sha, last_audited_at,
+            last_pr_count, suppressed_until, suppress_reason, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(project_id) DO UPDATE SET
+            last_audited_pr = excluded.last_audited_pr,
+            last_audited_sha = excluded.last_audited_sha,
+            last_audited_at = excluded.last_audited_at,
+            last_pr_count = excluded.last_pr_count,
+            suppressed_until = excluded.suppressed_until,
+            suppress_reason = excluded.suppress_reason,
+            updated_at = datetime('now')
+        """,
+        (project_id, new_pr, new_sha, new_at, new_cnt, new_sup, new_rsn),
+    )
+    conn.commit()
+    return _get_watermark(conn, project_id)
+
+
+def _has_github_origin(project_dir: Path) -> bool:
+    res = git_run(project_dir, ["remote", "get-url", "origin"])
+    if res.returncode != 0:
+        return False
+    return "github.com" in res.stdout.lower()
+
+
+def _detect_default_base_branch(project_dir: Path) -> str:
+    sym = git_run(project_dir, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+    if sym.returncode == 0 and "/" in sym.stdout:
+        return sym.stdout.strip().split("/", 1)[1]
+    for candidate in ("main", "master"):
+        chk = git_run(project_dir, ["rev-parse", "--verify", candidate])
+        if chk.returncode == 0:
+            return candidate
+    return "main"
+
+
+def _fetch_prs_via_gh(project_dir: Path, base_branch: str) -> list[dict[str, Any]] | None:
+    if not shutil.which("gh") or not _has_github_origin(project_dir):
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--state",
+                "merged",
+                "--base",
+                base_branch,
+                "--limit",
+                "100",
+                "--json",
+                "number,title,mergedAt,mergeCommit,additions,deletions,labels,headRefName,author",
+            ],
+            cwd=str(project_dir),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        raw = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(raw, list):
+        return None
+
+    prs: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        mc = item.get("mergeCommit") or {}
+        labels = [
+            str(lbl.get("name") or "").strip().lower()
+            for lbl in (item.get("labels") or [])
+            if isinstance(lbl, dict) and lbl.get("name")
+        ]
+        author_obj = item.get("author") or {}
+        prs.append(
+            {
+                "number": int(item.get("number") or 0),
+                "title": str(item.get("title") or ""),
+                "merged_at": str(item.get("mergedAt") or ""),
+                "sha": str(mc.get("oid") or ""),
+                "changed_lines": int(item.get("additions") or 0) + int(item.get("deletions") or 0),
+                "labels": labels,
+                "head_ref": str(item.get("headRefName") or ""),
+                "author": str(author_obj.get("login") or "").strip().lower(),
+            }
+        )
+    return prs
+
+
+def _is_ancestor(project_dir: Path, ancestor: str, descendant: str) -> bool | None:
+    if not ancestor or not descendant:
+        return False
+    res = git_run(project_dir, ["merge-base", "--is-ancestor", ancestor, descendant])
+    if res.returncode == 0:
+        return True
+    if res.returncode == 1:
+        return False
+    return None
+
+
+def _extract_head_ref(subject: str) -> str:
+    match = _MERGE_BRANCH_RE.search(subject)
+    return match.group(1) if match else ""
+
+
+def _fetch_prs_via_git(
+    project_dir: Path,
+    base_branch: str,
+    last_sha: str,
+) -> tuple[list[dict[str, Any]], bool]:
+    rev_target = base_branch
+    if git_run(project_dir, ["rev-parse", "--verify", base_branch]).returncode != 0:
+        rev_target = "HEAD"
+
+    used_sha_range = False
+    rev_range = rev_target
+    if (
+        last_sha
+        and git_run(project_dir, ["cat-file", "-e", f"{last_sha}^{{commit}}"]).returncode == 0
+        and _is_ancestor(project_dir, last_sha, rev_target) is True
+    ):
+        rev_range = f"{last_sha}..{rev_target}"
+        used_sha_range = True
+
+    log_res = git_run(
+        project_dir,
+        [
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--first-parent",
+            "-n",
+            "120",
+            "-m",
+            "--numstat",
+            f"--format={_LOG_MARKER}%H%x09%cI%x09%an%x09%s",
+            rev_range,
+        ],
+    )
+    if log_res.returncode != 0 or not log_res.stdout.strip():
+        return ([], used_sha_range)
+
+    prs: list[dict[str, Any]] = []
+    current_pr: dict[str, Any] | None = None
+    for row in log_res.stdout.splitlines():
+        if row.startswith(_LOG_MARKER):
+            if current_pr is not None:
+                prs.append(current_pr)
+                current_pr = None
+            cols = row[len(_LOG_MARKER) :].split("\t", 3)
+            if len(cols) < 4:
+                continue
+            sha, merged_at, author, subject = cols
+            m = _PR_SUBJECT_RE.search(subject)
+            if not m:
+                continue
+            pr_num = int(m.group(1) or m.group(2))
+            current_pr = {
+                "number": pr_num,
+                "title": subject,
+                "merged_at": merged_at,
+                "sha": sha,
+                "changed_lines": 0,
+                "labels": [],
+                "head_ref": _extract_head_ref(subject),
+                "author": author.strip().lower(),
+            }
+            continue
+
+        if current_pr is None or not row.strip():
+            continue
+        parts = row.split("\t")
+        if len(parts) < 3:
+            continue
+        add_s, del_s = parts[0].strip(), parts[1].strip()
+        if add_s.isdigit():
+            current_pr["changed_lines"] += int(add_s)
+        if del_s.isdigit():
+            current_pr["changed_lines"] += int(del_s)
+
+    if current_pr is not None:
+        prs.append(current_pr)
+    return (prs, used_sha_range)
+
+
+def _filter_prs(
+    prs: list[dict[str, Any]],
+    *,
+    project_dir: Path,
+    base_branch: str,
+    used_sha_range: bool,
+    watermark: dict[str, Any],
+    adopted_at: str,
+    eff_policy: dict[str, Any],
+) -> tuple[list[dict[str, Any]], int, int]:
+    last_pr = int(watermark.get("last_audited_pr") or 0)
+    last_sha = str(watermark.get("last_audited_sha") or "")
+    rev_target = base_branch
+    if git_run(project_dir, ["rev-parse", "--verify", base_branch]).returncode != 0:
+        rev_target = "HEAD"
+
+    has_valid_last_sha = bool(
+        last_sha and git_run(project_dir, ["cat-file", "-e", f"{last_sha}^{{commit}}"]).returncode == 0
+    )
+    last_is_ancestor = has_valid_last_sha and (_is_ancestor(project_dir, last_sha, rev_target) is True)
+    cutoff_dt = _parse_iso(watermark.get("last_audited_at")) or _parse_iso(adopted_at)
+    min_lines = int(eff_policy.get("min_changed_lines", 300))
+    excl_labels = {s.lower() for s in eff_policy.get("exclude_labels", [])}
+    excl_branches = tuple(s.lower() for s in eff_policy.get("exclude_branch_prefixes", []))
+    excl_authors = {s.lower() for s in eff_policy.get("exclude_authors", [])}
+
+    qualifying: list[dict[str, Any]] = []
+    noise_skipped = 0
+    excluded = 0
+
+    for pr in prs:
+        num = int(pr.get("number") or 0)
+        sha = str(pr.get("sha") or "")
+        if last_sha and sha == last_sha:
+            continue
+
+        m_dt = _parse_iso(pr.get("merged_at"))
+        fallback_seen = (last_pr > 0 and num > 0 and num <= last_pr) or (
+            cutoff_dt is not None and m_dt is not None and m_dt <= cutoff_dt
+        )
+        if not used_sha_range:
+            if last_is_ancestor and sha:
+                anc = _is_ancestor(project_dir, sha, last_sha)
+                if anc is True:
+                    continue
+                if anc is None and fallback_seen:
+                    continue
+            elif fallback_seen:
+                continue
+
+        labels = {str(lbl).lower() for lbl in (pr.get("labels") or [])}
+        head_ref = str(pr.get("head_ref") or "")
+        head_ref_l = head_ref.lower()
+        title = str(pr.get("title") or "")
+        author = str(pr.get("author") or "").lower()
+
+        if (
+            (labels & excl_labels)
+            or any(head_ref_l.startswith(pref) for pref in excl_branches)
+            or author in excl_authors
+            or "efficiency-audit" in head_ref_l
+            or "[efficiency-audit-skip]" in title.lower()
+        ):
+            excluded += 1
+            continue
+
+        if int(pr.get("changed_lines") or 0) < min_lines:
+            noise_skipped += 1
+            continue
+
+        qualifying.append(pr)
+
+    qualifying.sort(key=lambda x: int(x.get("number") or 0))
+    return (qualifying, noise_skipped, excluded)
+
+
+def _scan_codebase_packet(
+    project_dir: Path,
+    project_id: str,
+    qualifying_prs: list[dict[str, Any]],
+    conn: sqlite3.Connection,
+) -> dict[str, Any]:
+    ls_res = git_run(project_dir, ["ls-files", "-z"])
+    total_loc = 0
+    monoliths: list[dict[str, Any]] = []
+    if ls_res.returncode == 0:
+        for rel in ls_res.stdout.split("\0"):
+            if not rel:
+                continue
+            p = Path(rel)
+            if any(part in _SKIP_PARTS for part in p.parts):
+                continue
+            if p.name in _SKIP_NAMES or p.suffix.lower() in _SKIP_EXTS:
+                continue
+            full = project_dir / p
+            if not full.is_file():
+                continue
+            try:
+                if full.stat().st_size > 1_500_000:
+                    continue
+                with full.open("r", encoding="utf-8", errors="ignore") as handle:
+                    line_count = sum(1 for _ in handle)
+            except OSError:
+                continue
+            total_loc += line_count
+            if line_count >= 500:
+                monoliths.append({"file": redact_sensitive_text(rel), "lines": line_count})
+
+    monoliths.sort(key=lambda x: (-x["lines"], x["file"]))
+    monoliths_top = monoliths[:12]
+
+    hotspot_counts: Counter[str] = Counter()
+    for pr in qualifying_prs[-20:]:
+        sha = str(pr.get("sha") or "")
+        if not sha:
+            continue
+        changed_res = git_run(
+            project_dir,
+            ["-c", "core.quotePath=false", "show", "-m", "--first-parent", "--name-only", "--format=", sha],
+        )
+        if changed_res.returncode != 0:
+            continue
+        for fpath in changed_res.stdout.splitlines():
+            cleaned = fpath.strip()
+            if cleaned:
+                hotspot_counts[redact_sensitive_text(cleaned)] += 1
+
+    hotspots = [
+        {"file": path_key, "touches": count}
+        for path_key, count in hotspot_counts.most_common(10)
+    ]
+
+    bundle_assets: list[dict[str, Any]] = []
+    walk_skip = _SKIP_PARTS - {"dist"}
+    for cur_root, dirnames, _filenames in os.walk(project_dir, followlinks=False, onerror=lambda _: None):
+        dirnames[:] = [d for d in dirnames if d not in walk_skip]
+        if Path(cur_root).name != "dist":
+            continue
+        dirnames[:] = []
+        assets_dir = Path(cur_root) / "assets"
+        if not assets_dir.is_dir():
+            continue
+        for js_file in assets_dir.glob("*.js"):
+            try:
+                size_kb = round(js_file.stat().st_size / 1024.0, 2)
+                rel_js = str(js_file.relative_to(project_dir))
+                bundle_assets.append({"file": redact_sensitive_text(rel_js), "kb": size_kb})
+            except OSError:
+                continue
+    bundle_assets.sort(key=lambda x: -x["kb"])
+
+    open_events = 0
+    candidates_90d = 0
+    try:
+        row_open = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM events WHERE project_id = ? AND curation_state = 'open'",
+            (project_id,),
+        ).fetchone()
+        open_events = int(row_open["cnt"] or 0) if row_open else 0
+        row_cand = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM v_promotion_candidates "
+            "WHERE instr(',' || project_ids || ',', ',' || ? || ',') > 0",
+            (project_id,),
+        ).fetchone()
+        candidates_90d = int(row_cand["cnt"] or 0) if row_cand else 0
+    except sqlite3.Error:
+        pass
+
+    fanout = "4-stream" if (total_loc >= 5000 or len(monoliths) >= 5) else "single-worker"
+    recent_prs = [
+        {
+            "number": int(pr["number"]),
+            "title": redact_sensitive_text(str(pr["title"]))[:110],
+            "changed_lines": int(pr["changed_lines"]),
+            "merged_at": str(pr.get("merged_at") or ""),
+        }
+        for pr in qualifying_prs[-12:]
+    ]
+
+    return {
+        "total_tracked_loc": total_loc,
+        "monolith_count_gt_500l": len(monoliths),
+        "monoliths_gt_500l": monoliths_top,
+        "hotspot_files": hotspots,
+        "bundle_assets_kb": bundle_assets[:5],
+        "events_db_summary": {
+            "open_events": open_events,
+            "candidates_90d": candidates_90d,
+        },
+        "recent_qualifying_prs": recent_prs,
+        "recommended_lane": {
+            "catalog_id": "ag-neon-orchestrator",
+            "model": "gemini-4-neon-high",
+            "effort": "high",
+            "fanout": fanout,
+        },
+    }
+
+
+def _evaluate_project(
+    *,
+    project_id: str,
+    proj_meta: dict[str, Any],
+    eff_policy: dict[str, Any],
+    conn: sqlite3.Connection,
+    offline: bool,
+    include_packet: bool,
+) -> dict[str, Any]:
+    raw_root = str(proj_meta.get("canonical_root") or "").strip()
+    display_name = str(proj_meta.get("display_name") or project_id)
+    stack = str(proj_meta.get("stack") or "mixed")
+    adopted_at = str(proj_meta.get("adopted_at") or "")
+    threshold = int(eff_policy.get("pr_threshold", 10))
+    min_lines = int(eff_policy.get("min_changed_lines", 300))
+
+    expanded = Path(os.path.expanduser(raw_root)).resolve() if raw_root else Path()
+    watermark = _get_watermark(conn, project_id)
+    sup_dt = _parse_iso(watermark.get("suppressed_until"))
+    is_suppressed = bool(sup_dt is not None and sup_dt > _utc_now())
+
+    base_entry: dict[str, Any] = {
+        "project_id": project_id,
+        "display_name": redact_sensitive_text(display_name),
+        "stack": stack,
+        "canonical_root_redacted": redact_sensitive_text(str(expanded)) if raw_root else "",
+        "status": "below_threshold",
+        "triggered": False,
+        "suppressed": is_suppressed,
+        "suppressed_until": watermark.get("suppressed_until", ""),
+        "qualifying_pr_count": 0,
+        "noise_skipped_count": 0,
+        "excluded_count": 0,
+        "pr_threshold": threshold,
+        "min_changed_lines": min_lines,
+        "latest_pr_number": 0,
+        "latest_merge_sha": "",
+        "watermark": {
+            "last_audited_pr": watermark["last_audited_pr"],
+            "last_audited_sha": watermark["last_audited_sha"],
+            "last_audited_at": watermark["last_audited_at"],
+        },
+    }
+
+    if not raw_root or not expanded.is_dir() or not (expanded / ".git").exists():
+        base_entry["status"] = "missing_dir"
+        return base_entry
+
+    base_branch = _detect_default_base_branch(expanded)
+    prs = None if offline else _fetch_prs_via_gh(expanded, base_branch)
+    source_kind = "gh"
+    used_sha_range = False
+    if prs is None:
+        source_kind = "git"
+        prs, used_sha_range = _fetch_prs_via_git(
+            expanded, base_branch, watermark.get("last_audited_sha", "")
+        )
+
+    qualifying, noise_skipped, excluded = _filter_prs(
+        prs,
+        project_dir=expanded,
+        base_branch=base_branch,
+        used_sha_range=used_sha_range,
+        watermark=watermark,
+        adopted_at=adopted_at,
+        eff_policy=eff_policy,
+    )
+    enabled = bool(eff_policy.get("enabled", True))
+    q_count = len(qualifying)
+    latest_pr = int(qualifying[-1]["number"]) if qualifying else watermark["last_audited_pr"]
+    latest_sha = str(qualifying[-1]["sha"]) if qualifying else watermark["last_audited_sha"]
+    triggered = bool(enabled and not is_suppressed and q_count >= threshold)
+
+    base_entry.update(
+        {
+            "source": source_kind,
+            "qualifying_pr_count": q_count,
+            "noise_skipped_count": noise_skipped,
+            "excluded_count": excluded,
+            "latest_pr_number": latest_pr,
+            "latest_merge_sha": latest_sha,
+            "triggered": triggered,
+            "status": "suppressed" if is_suppressed else ("triggered" if triggered else "below_threshold"),
+        }
+    )
+
+    if triggered or include_packet:
+        base_entry["packet"] = _scan_codebase_packet(expanded, project_id, qualifying, conn)
+
+    return base_entry
+
+
+def _detect_head_baseline(project_dir: Path, offline: bool) -> tuple[int, str]:
+    base_branch = _detect_default_base_branch(project_dir)
+    base_res = git_run(project_dir, ["rev-parse", "--verify", base_branch])
+    if base_res.returncode != 0:
+        base_res = git_run(project_dir, ["rev-parse", "HEAD"])
+    head_sha = base_res.stdout.strip() if base_res.returncode == 0 else ""
+    prs = None if offline else _fetch_prs_via_gh(project_dir, base_branch)
+    if prs is None:
+        prs, _ = _fetch_prs_via_git(project_dir, base_branch, "")
+    max_pr = max((int(p.get("number") or 0) for p in prs), default=0)
+    return (max_pr, head_sha)
+
+
+def _enforce_packet_budget(payload: dict[str, Any], max_bytes: int = MAX_PACKET_BYTES) -> str:
+    rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+    if len(rendered.encode("utf-8")) <= max_bytes:
+        return rendered
+
+    for pr_limit, mon_limit, hot_limit, bun_limit in (
+        (6, 6, 6, 3),
+        (3, 4, 4, 2),
+        (1, 2, 2, 1),
+        (0, 1, 1, 0),
+        (0, 0, 0, 0),
+    ):
+        for entry in payload.get("projects", []):
+            pkt = entry.get("packet")
+            if not isinstance(pkt, dict):
+                continue
+            pkt["recent_qualifying_prs"] = list(pkt.get("recent_qualifying_prs", []))[-pr_limit:] if pr_limit else []
+            pkt["monoliths_gt_500l"] = list(pkt.get("monoliths_gt_500l", []))[:mon_limit]
+            pkt["hotspot_files"] = list(pkt.get("hotspot_files", []))[:hot_limit]
+            pkt["bundle_assets_kb"] = list(pkt.get("bundle_assets_kb", []))[:bun_limit]
+        rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+        if len(rendered.encode("utf-8")) <= max_bytes:
+            return rendered
+        compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if len(compact.encode("utf-8")) <= max_bytes:
+            return compact
+
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="os-efficiency-check",
+        description="Zero-token per-repo 10-PR watermark evaluator & 4-stream packet builder.",
+    )
+    parser.add_argument("--precheck", action="store_true", help="Exit 0 if any opted-in repo reached threshold, 1 otherwise.")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Inspect all opted-in projects read-only.")
+    parser.add_argument("--init-watermarks", action="store_true", help="Initialize baseline watermarks for adopted projects without one.")
+    parser.add_argument("--force", action="store_true", help="With --init-watermarks, overwrite existing watermarks to current HEAD.")
+    parser.add_argument("--mark-audited", metavar="PROJECT_ID", help="Advance watermark to current latest merged PR & HEAD.")
+    parser.add_argument("--suppress", metavar="PROJECT_ID", help="Suppress PROJECT_ID for --days (circuit breaker).")
+    parser.add_argument("--pr", type=int, default=0, help="Explicit PR number for --mark-audited.")
+    parser.add_argument("--sha", default="", help="Explicit merge commit SHA for --mark-audited.")
+    parser.add_argument("--days", type=int, default=0, help="Suppression duration in days (default: policy.suppress_days).")
+    parser.add_argument("--reason", default="rejected", help="Suppression reason for --suppress.")
+    parser.add_argument("--project-id", help="Evaluate or initialize only one specific project_id.")
+    parser.add_argument("--policy", help="Override policy.toml path.")
+    parser.add_argument("--db", help="Override SQLite events.db path.")
+    parser.add_argument("--repo-root", help="Override ArousOS repository root.")
+    parser.add_argument("--offline", action="store_true", help="Skip gh CLI and inspect local git history only.")
+    args = parser.parse_args()
+
+    try:
+        repo_root = resolve_repo_root(args.repo_root)
+        policy_path = resolve_policy_path(args.policy)
+        policy = load_policy(policy_path)
+        db_path = Path(args.db).expanduser() if args.db else get_db_path(repo_root)
+        eff_policy = dict(policy.get("efficiency_audit") or {})
+        projects = dict(policy.get("projects") or {})
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": redact_sensitive_text(str(exc))}), file=sys.stderr)
+        return 2
+
+    if args.project_id:
+        projects = {k: v for k, v in projects.items() if k == args.project_id}
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = connect_db(db_path=db_path, repo_root=repo_root, init_schema=True)
+        _ensure_watermark_table(conn)
+
+        if args.init_watermarks:
+            initialized: list[dict[str, Any]] = []
+            for pid, meta in sorted(projects.items()):
+                cur = _get_watermark(conn, pid)
+                if cur["exists"] and not args.force:
+                    initialized.append({"project_id": pid, "action": "kept", **cur})
+                    continue
+                raw_root = str((meta or {}).get("canonical_root") or "").strip()
+                pdir = Path(os.path.expanduser(raw_root)).resolve() if raw_root else Path()
+                if not raw_root or not pdir.is_dir():
+                    initialized.append({"project_id": pid, "action": "skipped_missing_dir"})
+                    continue
+                max_pr, head_sha = _detect_head_baseline(pdir, offline=args.offline)
+                wm = _upsert_watermark(
+                    conn,
+                    pid,
+                    last_audited_pr=max_pr,
+                    last_audited_sha=head_sha,
+                    last_audited_at=_utc_iso(),
+                    last_pr_count=0,
+                    suppressed_until="",
+                    suppress_reason="",
+                )
+                initialized.append({"project_id": pid, "action": "initialized", **wm})
+            print(json.dumps({"ok": True, "initialized": initialized}, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.mark_audited:
+            pid = args.mark_audited.strip()
+            meta = (policy.get("projects") or {}).get(pid) or {}
+            raw_root = str(meta.get("canonical_root") or "").strip()
+            pr_num = args.pr
+            sha_val = args.sha.strip()
+            if (pr_num <= 0 or not sha_val) and raw_root:
+                pdir = Path(os.path.expanduser(raw_root)).resolve()
+                if pdir.is_dir():
+                    det_pr, det_sha = _detect_head_baseline(pdir, offline=args.offline)
+                    if pr_num <= 0:
+                        pr_num = det_pr
+                    if not sha_val:
+                        sha_val = det_sha
+            wm = _upsert_watermark(
+                conn,
+                pid,
+                last_audited_pr=pr_num,
+                last_audited_sha=sha_val,
+                last_audited_at=_utc_iso(),
+                last_pr_count=0,
+                suppressed_until="",
+                suppress_reason="",
+            )
+            print(json.dumps({"ok": True, "project_id": pid, "watermark": wm}, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.suppress:
+            pid = args.suppress.strip()
+            days = args.days if args.days > 0 else int(eff_policy.get("suppress_days", 30))
+            until_iso = _utc_iso(_utc_now() + timedelta(days=days))
+            wm = _upsert_watermark(
+                conn,
+                pid,
+                suppressed_until=until_iso,
+                suppress_reason=redact_sensitive_text(str(args.reason or "rejected"))[:120],
+            )
+            print(json.dumps({"ok": True, "project_id": pid, "watermark": wm}, ensure_ascii=False, indent=2))
+            return 0
+
+        entries: list[dict[str, Any]] = []
+        triggered_ids: list[str] = []
+        include_packet = bool(args.as_json and not args.precheck)
+
+        for pid, meta in sorted(projects.items()):
+            try:
+                entry = _evaluate_project(
+                    project_id=pid,
+                    proj_meta=meta if isinstance(meta, dict) else {},
+                    eff_policy=eff_policy,
+                    conn=conn,
+                    offline=args.offline,
+                    include_packet=include_packet,
+                )
+            except Exception as exc:
+                entry = {
+                    "project_id": pid,
+                    "display_name": redact_sensitive_text(pid),
+                    "status": "error",
+                    "triggered": False,
+                    "suppressed": False,
+                    "qualifying_pr_count": 0,
+                    "pr_threshold": int(eff_policy.get("pr_threshold", 10)),
+                    "watermark": {"last_audited_pr": 0, "last_audited_sha": "", "last_audited_at": ""},
+                    "error": redact_sensitive_text(str(exc)),
+                }
+            entries.append(entry)
+            if entry["triggered"]:
+                triggered_ids.append(pid)
+
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "generated_at": _utc_iso(),
+            "policy_path": redact_sensitive_text(str(policy_path)),
+            "db_path": redact_sensitive_text(str(db_path)),
+            "policy": {
+                "enabled": bool(eff_policy.get("enabled", True)),
+                "pr_threshold": int(eff_policy.get("pr_threshold", 10)),
+                "min_changed_lines": int(eff_policy.get("min_changed_lines", 300)),
+                "suppress_days": int(eff_policy.get("suppress_days", 30)),
+            },
+            "triggered_projects": triggered_ids,
+            "projects": entries,
+        }
+
+        if args.precheck:
+            if triggered_ids:
+                precheck_out = {
+                    **payload,
+                    "projects": [e for e in entries if e["triggered"]],
+                }
+                print(_enforce_packet_budget(precheck_out))
+                return 0
+            return 1
+
+        print(_enforce_packet_budget(payload))
+        return 0
+    except Exception as exc:
+        print(
+            json.dumps(
+                {"ok": False, "error": redact_sensitive_text(str(exc))},
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

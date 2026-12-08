@@ -11,6 +11,20 @@ project_id = "orca-bots"
 command_regex = "collect-friction\\.mjs.*--precheck"
 exit_codes = [1]
 
+[[capture.ignore_exit_rules]]
+project_id = ""
+command_regex = "os-efficiency-check.*--precheck"
+exit_codes = [1]
+
+[efficiency_audit]
+enabled = true
+pr_threshold = 10
+min_changed_lines = 300
+suppress_days = 30
+exclude_labels = ["efficiency-audit", "dependencies", "automated"]
+exclude_branch_prefixes = ["chore/efficiency-audit-", "curate/", "dependabot/", "renovate/"]
+exclude_authors = ["dependabot[bot]", "renovate[bot]"]
+
 [budgets.defaults]
 warn = 500
 hard = 800
