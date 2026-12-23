@@ -60,10 +60,99 @@ _SKIP_EXTS = frozenset(
         ".db",
         ".pyc",
         ".lock",
+        ".json",
+        ".res",
+        ".md",
+        ".markdown",
+        ".html",
+        ".htm",
+        ".txt",
+        ".yml",
+        ".yaml",
+        ".toml",
+        ".csv",
+        ".xml",
+        ".map",
     }
 )
 _SKIP_NAMES = frozenset({"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock"})
-_SKIP_PARTS = frozenset({"node_modules", ".venv", "venv", "dist", "build", ".git", "__pycache__"})
+_SKIP_SUFFIXES = (".d.ts", ".min.js", ".min.css", ".generated.ts", ".generated.py", ".generated.gd")
+_SKIP_PARTS = frozenset(
+    {
+        "node_modules",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        ".git",
+        "__pycache__",
+        "tests",
+        "test",
+        "__tests__",
+        "fixtures",
+        "docs",
+        "doc",
+        "generated",
+        "data",
+        "assets",
+    }
+)
+
+
+def _is_prod_code_path(rel: str) -> bool:
+    p = Path(rel)
+    if any(part in _SKIP_PARTS for part in p.parts):
+        return False
+    name_l = p.name.lower()
+    if name_l in _SKIP_NAMES:
+        return False
+    if name_l.startswith(".") and not p.suffix:
+        return False
+    if any(name_l.endswith(suf) for suf in _SKIP_SUFFIXES):
+        return False
+    if p.suffix.lower() in _SKIP_EXTS:
+        return False
+    return True
+
+
+def _normalize_numstat_path(raw_path: str) -> str:
+    path = raw_path.strip()
+    if " => " not in path:
+        return path
+    if "{" in path and "}" in path:
+        return re.sub(r"\{[^{}]* => ([^{}]*)\}", r"\1", path)
+    return path.split(" => ", 1)[1].strip()
+
+
+def _pr_code_delta(project_dir: Path, sha: str) -> tuple[int, int, int] | None:
+    """Return (total_files, prod_code_files, prod_code_lines) for commit sha, or None if unavailable."""
+    if not sha:
+        return None
+    res = git_run(
+        project_dir,
+        ["-c", "core.quotePath=false", "show", "-m", "--first-parent", "--numstat", "--format=", sha],
+    )
+    if res.returncode != 0:
+        return None
+    total_files = 0
+    prod_files = 0
+    prod_lines = 0
+    for row in res.stdout.splitlines():
+        if not row.strip():
+            continue
+        parts = row.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        total_files += 1
+        fpath = _normalize_numstat_path(parts[2])
+        if _is_prod_code_path(fpath):
+            prod_files += 1
+            add_s, del_s = parts[0].strip(), parts[1].strip()
+            if add_s.isdigit():
+                prod_lines += int(add_s)
+            if del_s.isdigit():
+                prod_lines += int(del_s)
+    return (total_files, prod_files, prod_lines)
 
 
 def _utc_now() -> datetime:
@@ -107,24 +196,39 @@ def _ensure_watermark_table(conn: sqlite3.Connection) -> None:
     )
 
 
-def _get_watermark(conn: sqlite3.Connection, project_id: str) -> dict[str, Any]:
-    _ensure_watermark_table(conn)
-    row = conn.execute(
-        "SELECT project_id, last_audited_pr, last_audited_sha, last_audited_at, "
-        "last_pr_count, suppressed_until, suppress_reason FROM efficiency_watermarks "
-        "WHERE project_id = ?",
-        (project_id,),
-    ).fetchone()
+def _empty_watermark() -> dict[str, Any]:
+    return {
+        "exists": False,
+        "last_audited_pr": 0,
+        "last_audited_sha": "",
+        "last_audited_at": "",
+        "last_pr_count": 0,
+        "suppressed_until": "",
+        "suppress_reason": "",
+    }
+
+
+def _get_watermark(
+    conn: sqlite3.Connection | None,
+    project_id: str,
+    *,
+    ensure_table: bool = False,
+) -> dict[str, Any]:
+    if conn is None:
+        return _empty_watermark()
+    if ensure_table:
+        _ensure_watermark_table(conn)
+    try:
+        row = conn.execute(
+            "SELECT project_id, last_audited_pr, last_audited_sha, last_audited_at, "
+            "last_pr_count, suppressed_until, suppress_reason FROM efficiency_watermarks "
+            "WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return _empty_watermark()
     if row is None:
-        return {
-            "exists": False,
-            "last_audited_pr": 0,
-            "last_audited_sha": "",
-            "last_audited_at": "",
-            "last_pr_count": 0,
-            "suppressed_until": "",
-            "suppress_reason": "",
-        }
+        return _empty_watermark()
     return {
         "exists": True,
         "last_audited_pr": int(row["last_audited_pr"] or 0),
@@ -146,8 +250,20 @@ def _upsert_watermark(
     last_pr_count: int | None = None,
     suppressed_until: str | None = None,
     suppress_reason: str | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
-    cur = _get_watermark(conn, project_id)
+    cur = _get_watermark(conn, project_id, ensure_table=True)
+    if (
+        last_audited_pr is not None
+        and not force
+        and cur["last_audited_pr"] > 0
+        and int(last_audited_pr) < cur["last_audited_pr"]
+    ):
+        raise ValueError(
+            f"Refusing to rewind watermark for {project_id}: "
+            f"PR #{int(last_audited_pr)} < current PR #{cur['last_audited_pr']}. "
+            "Pass --force to override."
+        )
     new_pr = cur["last_audited_pr"] if last_audited_pr is None else max(0, int(last_audited_pr))
     new_sha = cur["last_audited_sha"] if last_audited_sha is None else str(last_audited_sha)
     new_at = cur["last_audited_at"] if last_audited_at is None else str(last_audited_at)
@@ -208,7 +324,7 @@ def _fetch_prs_via_gh(project_dir: Path, base_branch: str) -> list[dict[str, Any
                 "--base",
                 base_branch,
                 "--limit",
-                "100",
+                "250",
                 "--json",
                 "number,title,mergedAt,mergeCommit,additions,deletions,labels,headRefName,author",
             ],
@@ -298,7 +414,7 @@ def _fetch_prs_via_git(
             "log",
             "--first-parent",
             "-n",
-            "120",
+            "300",
             "-m",
             "--numstat",
             f"--format={_LOG_MARKER}%H%x09%cI%x09%an%x09%s",
@@ -376,6 +492,14 @@ def _filter_prs(
     excl_labels = {s.lower() for s in eff_policy.get("exclude_labels", [])}
     excl_branches = tuple(s.lower() for s in eff_policy.get("exclude_branch_prefixes", []))
     excl_authors = {s.lower() for s in eff_policy.get("exclude_authors", [])}
+    excl_title_res: list[re.Pattern[str]] = []
+    for pat in eff_policy.get("exclude_title_patterns", []):
+        if not isinstance(pat, str) or not pat.strip():
+            continue
+        try:
+            excl_title_res.append(re.compile(pat, re.IGNORECASE))
+        except re.error:
+            continue
 
     qualifying: list[dict[str, Any]] = []
     noise_skipped = 0
@@ -413,15 +537,28 @@ def _filter_prs(
             or author in excl_authors
             or "efficiency-audit" in head_ref_l
             or "[efficiency-audit-skip]" in title.lower()
+            or any(rx.search(title) for rx in excl_title_res)
         ):
             excluded += 1
             continue
 
-        if int(pr.get("changed_lines") or 0) < min_lines:
+        delta = _pr_code_delta(project_dir, sha) if sha else None
+        if delta is not None:
+            total_files, prod_files, prod_lines = delta
+            if total_files > 0 and prod_files == 0:
+                excluded += 1
+                continue
+            effective_lines = prod_lines
+        else:
+            effective_lines = int(pr.get("changed_lines") or 0)
+
+        if effective_lines < min_lines:
             noise_skipped += 1
             continue
 
-        qualifying.append(pr)
+        pr_copy = dict(pr)
+        pr_copy["code_changed_lines"] = effective_lines
+        qualifying.append(pr_copy)
 
     qualifying.sort(key=lambda x: int(x.get("number") or 0))
     return (qualifying, noise_skipped, excluded)
@@ -431,7 +568,7 @@ def _scan_codebase_packet(
     project_dir: Path,
     project_id: str,
     qualifying_prs: list[dict[str, Any]],
-    conn: sqlite3.Connection,
+    conn: sqlite3.Connection | None,
 ) -> dict[str, Any]:
     ls_res = git_run(project_dir, ["ls-files", "-z"])
     total_loc = 0
@@ -440,12 +577,9 @@ def _scan_codebase_packet(
         for rel in ls_res.stdout.split("\0"):
             if not rel:
                 continue
-            p = Path(rel)
-            if any(part in _SKIP_PARTS for part in p.parts):
+            if not _is_prod_code_path(rel):
                 continue
-            if p.name in _SKIP_NAMES or p.suffix.lower() in _SKIP_EXTS:
-                continue
-            full = project_dir / p
+            full = project_dir / rel
             if not full.is_file():
                 continue
             try:
@@ -461,6 +595,7 @@ def _scan_codebase_packet(
 
     monoliths.sort(key=lambda x: (-x["lines"], x["file"]))
     monoliths_top = monoliths[:12]
+    monolith_file_set = {m["file"] for m in monoliths}
 
     hotspot_counts: Counter[str] = Counter()
     for pr in qualifying_prs[-20:]:
@@ -475,7 +610,7 @@ def _scan_codebase_packet(
             continue
         for fpath in changed_res.stdout.splitlines():
             cleaned = fpath.strip()
-            if cleaned:
+            if cleaned and _is_prod_code_path(cleaned):
                 hotspot_counts[redact_sensitive_text(cleaned)] += 1
 
     hotspots = [
@@ -490,13 +625,18 @@ def _scan_codebase_packet(
         if Path(cur_root).name != "dist":
             continue
         dirnames[:] = []
+        rel_dist = str(Path(cur_root).relative_to(project_dir))
+        if git_run(project_dir, ["check-ignore", "-q", rel_dist]).returncode == 0:
+            continue
         assets_dir = Path(cur_root) / "assets"
         if not assets_dir.is_dir():
             continue
         for js_file in assets_dir.glob("*.js"):
             try:
-                size_kb = round(js_file.stat().st_size / 1024.0, 2)
                 rel_js = str(js_file.relative_to(project_dir))
+                if git_run(project_dir, ["check-ignore", "-q", rel_js]).returncode == 0:
+                    continue
+                size_kb = round(js_file.stat().st_size / 1024.0, 2)
                 bundle_assets.append({"file": redact_sensitive_text(rel_js), "kb": size_kb})
             except OSError:
                 continue
@@ -504,22 +644,27 @@ def _scan_codebase_packet(
 
     open_events = 0
     candidates_90d = 0
-    try:
-        row_open = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM events WHERE project_id = ? AND curation_state = 'open'",
-            (project_id,),
-        ).fetchone()
-        open_events = int(row_open["cnt"] or 0) if row_open else 0
-        row_cand = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM v_promotion_candidates "
-            "WHERE instr(',' || project_ids || ',', ',' || ? || ',') > 0",
-            (project_id,),
-        ).fetchone()
-        candidates_90d = int(row_cand["cnt"] or 0) if row_cand else 0
-    except sqlite3.Error:
-        pass
+    if conn is not None:
+        try:
+            row_open = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM events WHERE project_id = ? AND curation_state = 'open'",
+                (project_id,),
+            ).fetchone()
+            open_events = int(row_open["cnt"] or 0) if row_open else 0
+            row_cand = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM v_promotion_candidates "
+                "WHERE instr(',' || project_ids || ',', ',' || ? || ',') > 0",
+                (project_id,),
+            ).fetchone()
+            candidates_90d = int(row_cand["cnt"] or 0) if row_cand else 0
+        except sqlite3.Error:
+            pass
 
-    fanout = "4-stream" if (total_loc >= 5000 or len(monoliths) >= 5) else "single-worker"
+    delta_code_lines = sum(
+        int(p.get("code_changed_lines", p.get("changed_lines", 0))) for p in qualifying_prs
+    )
+    touched_monoliths = sum(1 for h in hotspots if h["file"] in monolith_file_set)
+    fanout = "4-stream" if (delta_code_lines >= 5000 or touched_monoliths >= 5) else "single-worker"
     recent_prs = [
         {
             "number": int(pr["number"]),
@@ -532,6 +677,7 @@ def _scan_codebase_packet(
 
     return {
         "total_tracked_loc": total_loc,
+        "delta_code_lines": delta_code_lines,
         "monolith_count_gt_500l": len(monoliths),
         "monoliths_gt_500l": monoliths_top,
         "hotspot_files": hotspots,
@@ -555,7 +701,7 @@ def _evaluate_project(
     project_id: str,
     proj_meta: dict[str, Any],
     eff_policy: dict[str, Any],
-    conn: sqlite3.Connection,
+    conn: sqlite3.Connection | None,
     offline: bool,
     include_packet: bool,
 ) -> dict[str, Any]:
@@ -563,13 +709,24 @@ def _evaluate_project(
     display_name = str(proj_meta.get("display_name") or project_id)
     stack = str(proj_meta.get("stack") or "mixed")
     adopted_at = str(proj_meta.get("adopted_at") or "")
-    threshold = int(eff_policy.get("pr_threshold", 10))
+    threshold = int(eff_policy.get("pr_threshold", 20))
     min_lines = int(eff_policy.get("min_changed_lines", 300))
+    min_interval_days = max(0, int(eff_policy.get("min_interval_days", 7)))
 
     expanded = Path(os.path.expanduser(raw_root)).resolve() if raw_root else Path()
     watermark = _get_watermark(conn, project_id)
+    now = _utc_now()
     sup_dt = _parse_iso(watermark.get("suppressed_until"))
-    is_suppressed = bool(sup_dt is not None and sup_dt > _utc_now())
+    is_suppressed = bool(sup_dt is not None and sup_dt > now)
+
+    last_at_dt = _parse_iso(watermark.get("last_audited_at"))
+    in_cooldown = False
+    next_eligible_at = ""
+    if min_interval_days > 0 and last_at_dt is not None:
+        eligible_dt = last_at_dt + timedelta(days=min_interval_days)
+        if now < eligible_dt:
+            in_cooldown = True
+            next_eligible_at = _utc_iso(eligible_dt)
 
     base_entry: dict[str, Any] = {
         "project_id": project_id,
@@ -621,20 +778,29 @@ def _evaluate_project(
     q_count = len(qualifying)
     latest_pr = int(qualifying[-1]["number"]) if qualifying else watermark["last_audited_pr"]
     latest_sha = str(qualifying[-1]["sha"]) if qualifying else watermark["last_audited_sha"]
-    triggered = bool(enabled and not is_suppressed and q_count >= threshold)
+    triggered = bool(enabled and not is_suppressed and not in_cooldown and q_count >= threshold)
+    if is_suppressed:
+        status = "suppressed"
+    elif in_cooldown:
+        status = "cooldown"
+    elif triggered:
+        status = "triggered"
+    else:
+        status = "below_threshold"
 
-    base_entry.update(
-        {
-            "source": source_kind,
-            "qualifying_pr_count": q_count,
-            "noise_skipped_count": noise_skipped,
-            "excluded_count": excluded,
-            "latest_pr_number": latest_pr,
-            "latest_merge_sha": latest_sha,
-            "triggered": triggered,
-            "status": "suppressed" if is_suppressed else ("triggered" if triggered else "below_threshold"),
-        }
-    )
+    updates: dict[str, Any] = {
+        "source": source_kind,
+        "qualifying_pr_count": q_count,
+        "noise_skipped_count": noise_skipped,
+        "excluded_count": excluded,
+        "latest_pr_number": latest_pr,
+        "latest_merge_sha": latest_sha,
+        "triggered": triggered,
+        "status": status,
+    }
+    if next_eligible_at:
+        updates["next_eligible_at"] = next_eligible_at
+    base_entry.update(updates)
 
     if triggered or include_packet:
         base_entry["packet"] = _scan_codebase_packet(expanded, project_id, qualifying, conn)
@@ -693,7 +859,7 @@ def main() -> int:
     parser.add_argument("--precheck", action="store_true", help="Exit 0 if any opted-in repo reached threshold, 1 otherwise.")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Inspect all opted-in projects read-only.")
     parser.add_argument("--init-watermarks", action="store_true", help="Initialize baseline watermarks for adopted projects without one.")
-    parser.add_argument("--force", action="store_true", help="With --init-watermarks, overwrite existing watermarks to current HEAD.")
+    parser.add_argument("--force", action="store_true", help="With --init-watermarks, overwrite existing watermarks; with --mark-audited, allow rewinding last_audited_pr.")
     parser.add_argument("--mark-audited", metavar="PROJECT_ID", help="Advance watermark to current latest merged PR & HEAD.")
     parser.add_argument("--suppress", metavar="PROJECT_ID", help="Suppress PROJECT_ID for --days (circuit breaker).")
     parser.add_argument("--pr", type=int, default=0, help="Explicit PR number for --mark-audited.")
@@ -722,14 +888,18 @@ def main() -> int:
         projects = {k: v for k, v in projects.items() if k == args.project_id}
 
     conn: sqlite3.Connection | None = None
+    needs_write = bool(args.init_watermarks or args.mark_audited or args.suppress)
     try:
-        conn = connect_db(db_path=db_path, repo_root=repo_root, init_schema=True)
-        _ensure_watermark_table(conn)
+        if needs_write:
+            conn = connect_db(db_path=db_path, repo_root=repo_root, init_schema=True)
+            _ensure_watermark_table(conn)
+        else:
+            conn = connect_db(db_path=db_path, repo_root=repo_root, init_schema=False, read_only=True)
 
         if args.init_watermarks:
             initialized: list[dict[str, Any]] = []
             for pid, meta in sorted(projects.items()):
-                cur = _get_watermark(conn, pid)
+                cur = _get_watermark(conn, pid, ensure_table=True)
                 if cur["exists"] and not args.force:
                     initialized.append({"project_id": pid, "action": "kept", **cur})
                     continue
@@ -748,6 +918,7 @@ def main() -> int:
                     last_pr_count=0,
                     suppressed_until="",
                     suppress_reason="",
+                    force=args.force,
                 )
                 initialized.append({"project_id": pid, "action": "initialized", **wm})
             print(json.dumps({"ok": True, "initialized": initialized}, ensure_ascii=False, indent=2))
@@ -776,6 +947,7 @@ def main() -> int:
                 last_pr_count=0,
                 suppressed_until="",
                 suppress_reason="",
+                force=args.force,
             )
             print(json.dumps({"ok": True, "project_id": pid, "watermark": wm}, ensure_ascii=False, indent=2))
             return 0
@@ -815,7 +987,7 @@ def main() -> int:
                     "triggered": False,
                     "suppressed": False,
                     "qualifying_pr_count": 0,
-                    "pr_threshold": int(eff_policy.get("pr_threshold", 10)),
+                    "pr_threshold": int(eff_policy.get("pr_threshold", 20)),
                     "watermark": {"last_audited_pr": 0, "last_audited_sha": "", "last_audited_at": ""},
                     "error": redact_sensitive_text(str(exc)),
                 }
@@ -830,8 +1002,9 @@ def main() -> int:
             "db_path": redact_sensitive_text(str(db_path)),
             "policy": {
                 "enabled": bool(eff_policy.get("enabled", True)),
-                "pr_threshold": int(eff_policy.get("pr_threshold", 10)),
+                "pr_threshold": int(eff_policy.get("pr_threshold", 20)),
                 "min_changed_lines": int(eff_policy.get("min_changed_lines", 300)),
+                "min_interval_days": max(0, int(eff_policy.get("min_interval_days", 7))),
                 "suppress_days": int(eff_policy.get("suppress_days", 30)),
             },
             "triggered_projects": triggered_ids,

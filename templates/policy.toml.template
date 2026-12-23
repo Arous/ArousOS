@@ -18,11 +18,13 @@ exit_codes = [1]
 
 [efficiency_audit]
 enabled = true
-pr_threshold = 10
+pr_threshold = 20
 min_changed_lines = 300
+min_interval_days = 7
 suppress_days = 30
-exclude_labels = ["efficiency-audit", "dependencies", "automated"]
-exclude_branch_prefixes = ["chore/efficiency-audit-", "curate/", "dependabot/", "renovate/"]
+exclude_labels = ["efficiency-audit", "dependencies", "automated", "test", "tests", "docs", "documentation", "assets", "generated", "perf-followup"]
+exclude_branch_prefixes = ["chore/efficiency-audit-", "curate/", "dependabot/", "renovate/", "eff", "perf/eff", "fix/eff", "test/", "tests/", "docs/", "assets/"]
+exclude_title_patterns = ["^\\[?efficiency-audit", "\\b[OY]-P0-\\d+", "\\beff\\d{2,}\\b", "^(?:test|docs)(?:\\([^)]*\\))?:", "\\[efficiency-audit-skip\\]"]
 exclude_authors = ["dependabot[bot]", "renovate[bot]"]
 
 [budgets.defaults]

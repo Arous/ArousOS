@@ -15,6 +15,7 @@
         "enabled": { "type": "boolean" },
         "pr_threshold": { "type": "integer", "minimum": 1 },
         "min_changed_lines": { "type": "integer", "minimum": 0 },
+        "min_interval_days": { "type": "integer", "minimum": 0 },
         "suppress_days": { "type": "integer", "minimum": 1 }
       }
     },
@@ -41,12 +42,13 @@
           "display_name": { "type": "string" },
           "stack": { "type": "string" },
           "canonical_root_redacted": { "type": "string" },
-          "status": { "type": "string", "enum": ["triggered", "below_threshold", "suppressed", "missing_dir", "error"] },
+          "status": { "type": "string", "enum": ["triggered", "below_threshold", "cooldown", "suppressed", "missing_dir", "error"] },
           "source": { "type": "string" },
           "error": { "type": "string" },
           "triggered": { "type": "boolean" },
           "suppressed": { "type": "boolean" },
           "suppressed_until": { "type": "string" },
+          "next_eligible_at": { "type": "string" },
           "qualifying_pr_count": { "type": "integer", "minimum": 0 },
           "noise_skipped_count": { "type": "integer", "minimum": 0 },
           "excluded_count": { "type": "integer", "minimum": 0 },
@@ -66,6 +68,7 @@
             "type": "object",
             "properties": {
               "total_tracked_loc": { "type": "integer" },
+              "delta_code_lines": { "type": "integer", "minimum": 0 },
               "monolith_count_gt_500l": { "type": "integer" },
               "monoliths_gt_500l": { "type": "array" },
               "hotspot_files": { "type": "array" },
