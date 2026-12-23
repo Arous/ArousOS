@@ -170,15 +170,41 @@ def default_policy() -> dict[str, Any]:
         },
         "efficiency_audit": {
             "enabled": True,
-            "pr_threshold": 10,
+            "pr_threshold": 20,
             "min_changed_lines": 300,
+            "min_interval_days": 7,
             "suppress_days": 30,
-            "exclude_labels": ["efficiency-audit", "dependencies", "automated"],
+            "exclude_labels": [
+                "efficiency-audit",
+                "dependencies",
+                "automated",
+                "test",
+                "tests",
+                "docs",
+                "documentation",
+                "assets",
+                "generated",
+                "perf-followup",
+            ],
             "exclude_branch_prefixes": [
                 "chore/efficiency-audit-",
                 "curate/",
                 "dependabot/",
                 "renovate/",
+                "eff",
+                "perf/eff",
+                "fix/eff",
+                "test/",
+                "tests/",
+                "docs/",
+                "assets/",
+            ],
+            "exclude_title_patterns": [
+                r"^\[?efficiency-audit",
+                r"\b[OY]-P0-\d+",
+                r"\beff\d{2,}\b",
+                r"^(?:test|docs)(?:\([^)]*\))?:",
+                r"\[efficiency-audit-skip\]",
             ],
             "exclude_authors": ["dependabot[bot]", "renovate[bot]"],
         },
@@ -335,8 +361,16 @@ def _normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         eff["min_changed_lines"] = max(
             0, _coerce_int(raw_eff.get("min_changed_lines"), eff["min_changed_lines"])
         )
+        eff["min_interval_days"] = max(
+            0, _coerce_int(raw_eff.get("min_interval_days"), eff["min_interval_days"])
+        )
         eff["suppress_days"] = max(1, _coerce_int(raw_eff.get("suppress_days"), eff["suppress_days"]))
-        for list_key in ("exclude_labels", "exclude_branch_prefixes", "exclude_authors"):
+        for list_key in (
+            "exclude_labels",
+            "exclude_branch_prefixes",
+            "exclude_title_patterns",
+            "exclude_authors",
+        ):
             raw_list = raw_eff.get(list_key)
             if isinstance(raw_list, list):
                 eff[list_key] = [
@@ -349,9 +383,11 @@ def _normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
                 "enabled",
                 "pr_threshold",
                 "min_changed_lines",
+                "min_interval_days",
                 "suppress_days",
                 "exclude_labels",
                 "exclude_branch_prefixes",
+                "exclude_title_patterns",
                 "exclude_authors",
             ):
                 eff[k] = copy.deepcopy(v)
@@ -1195,9 +1231,23 @@ def connect_db(
     db_path: Path | None = None,
     repo_root: Path | None = None,
     init_schema: bool = True,
-) -> sqlite3.Connection:
+    read_only: bool = False,
+) -> sqlite3.Connection | None:
     """Open SQLite connection with busy_timeout, WAL->TRUNCATE fallback, and migration."""
     resolved_db = Path(db_path).expanduser() if db_path is not None else get_db_path(repo_root)
+    if read_only:
+        if not resolved_db.is_file():
+            return None
+        wal_path = Path(f"{resolved_db}-wal")
+        # SQLite WAL mode creates 0-byte -wal/-shm sidecars even with mode=ro when none exist.
+        # Use immutable=1 only when no -wal sidecar exists to avoid both sidecar writes and stale reads.
+        query = "mode=ro" if wal_path.exists() else "mode=ro&immutable=1"
+        uri = f"{resolved_db.resolve().as_uri()}?{query}"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        return conn
+
     resolved_db.parent.mkdir(parents=True, exist_ok=True)
 
     conn = sqlite3.connect(str(resolved_db), timeout=5.0)
